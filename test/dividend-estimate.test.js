@@ -762,3 +762,359 @@ test('未受渡の買付を含まないスナップショットはエラーに�
     /snapshot/,
   );
 });
+
+test('受渡日あり買付と受渡日なし売却が混在しても基準日で相殺する', () => {
+  // 3/29買付（3/31受渡）と3/30売却（受渡日省略、翌日3/31受渡と
+  // みなす）は、どちらも3/31基準日に有効で相殺し0株になる。
+  // スナップショット（3/30、約定基準）にも保有はない。買付だけを
+  // 逆反映すると保有超過の例外になるため、売却も調整対象に含める。
+  const { payments, skipped } = estimateDividendPayments({
+    snapshot: { asOfDate: '2021-03-30', positions: [] },
+    trades: [
+      {
+        date: '2021-03-29',
+        settlementDate: '2021-03-31',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1000,
+      },
+      {
+        date: '2021-03-30',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 1100,
+      },
+    ],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-09-30',
+        paymentDate: '2021-12-03',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  assert.equal(payments.length, 0);
+  assert.deepEqual(
+    skipped.map((entry) => entry.reason),
+    ['no holding', 'no holding'],
+  );
+});
+
+test('受渡日なし買付と受渡日あり売却が混在しても基準日で判定する', () => {
+  // 逆の混在。3/30買付（受渡日省略）は3/31基準日に有効で、
+  // 3/30売却（4/1受渡）はまだ有効でないため、100株が対象になる。
+  // 平均取得価格も買付価格に戻る。受渡後の基準日では対象にならない。
+  const { payments, skipped } = estimateDividendPayments({
+    snapshot: { asOfDate: '2021-03-30', positions: [] },
+    trades: [
+      {
+        date: '2021-03-30',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1000,
+      },
+      {
+        date: '2021-03-30',
+        settlementDate: '2021-04-01',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 1100,
+      },
+    ],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-09-30',
+        paymentDate: '2021-12-03',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].eligibleQuantity, 100);
+  assert.equal(payments[0].amount, 3000);
+  assert.equal(payments[0].averageAcquisitionPrice, 1000);
+  assert.deepEqual(skipped.map((entry) => entry.reason), ['no holding']);
+});
+
+test('受渡日なし取引が起点をまたぐ場合は翌日受渡として調整する', () => {
+  const event = {
+    assetType: 'stock',
+    code: '8880',
+    name: 'ダミー商事',
+    recordDate: '2021-03-31',
+    paymentDate: '2021-06-25',
+    amountPerUnit: 30,
+    source: 'dummy-public',
+  };
+  // 起点日（3/30）約定で受渡日を省略した買付は、起点時点では
+  // 未受渡だが、3/31基準日には有効になる。
+  const buy = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 100,
+        averagePrice: 1000,
+      }],
+    },
+    trades: [{
+      date: '2021-03-30',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1000,
+    }],
+    events: [event],
+  });
+  assert.equal(buy.payments[0].eligibleQuantity, 100);
+  assert.equal(buy.payments[0].amount, 3000);
+  assert.equal(buy.payments[0].averageAcquisitionPrice, 1000);
+  // 同じく起点日約定の売却（受渡日省略）は3/31基準日に有効で、
+  // 一部売却後の50株だけが対象になる。
+  const sell = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 50,
+        averagePrice: 1000,
+      }],
+    },
+    trades: [{
+      date: '2021-03-30',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'sell',
+      quantity: 50,
+      unitPrice: 1100,
+    }],
+    events: [event],
+  });
+  assert.equal(sell.payments[0].eligibleQuantity, 50);
+  assert.equal(sell.payments[0].amount, 1500);
+  assert.equal(sell.payments[0].averageAcquisitionPrice, 1000);
+  // 起点日約定の買付（受渡日省略）を含まないスナップショットは、
+  // 受渡日ありの未受渡買付と同じく約定基準の契約違反として
+  // エラーにする。
+  assert.throws(
+    () => estimateDividendPayments({
+      snapshot: { asOfDate: '2021-03-30', positions: [] },
+      trades: [{
+        date: '2021-03-30',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1000,
+      }],
+      events: [event],
+    }),
+    /snapshot/,
+  );
+});
+
+test('未受渡買付を相殺する起点以前の売却も調整対象に含める', () => {
+  const event = {
+    assetType: 'stock',
+    code: '8880',
+    name: 'ダミー商事',
+    recordDate: '2021-03-31',
+    paymentDate: '2021-06-25',
+    amountPerUnit: 30,
+    source: 'dummy-public',
+  };
+  // 売却の受渡日省略（3/29約定、3/30受渡とみなす）が起点日
+  // （3/30）以前に有効でも、未受渡買付（3/28約定、3/31受渡）を
+  // 相殺しているため、両方を逆反映してから再適用する。
+  const fallbackSell = estimateDividendPayments({
+    snapshot: { asOfDate: '2021-03-30', positions: [] },
+    trades: [
+      {
+        date: '2021-03-28',
+        settlementDate: '2021-03-31',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1000,
+      },
+      {
+        date: '2021-03-29',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 1100,
+      },
+    ],
+    events: [event],
+  });
+  assert.equal(fallbackSell.payments.length, 0);
+  assert.deepEqual(
+    fallbackSell.skipped.map((entry) => entry.reason),
+    ['no holding'],
+  );
+  // 売却に受渡日があり起点日以前に受渡済みの場合も同じ。
+  const settledSell = estimateDividendPayments({
+    snapshot: { asOfDate: '2021-03-30', positions: [] },
+    trades: [
+      {
+        date: '2021-03-29',
+        settlementDate: '2021-03-31',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1000,
+      },
+      {
+        date: '2021-03-30',
+        settlementDate: '2021-03-30',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 1100,
+      },
+    ],
+    events: [event],
+  });
+  assert.equal(settledSell.payments.length, 0);
+  assert.deepEqual(
+    settledSell.skipped.map((entry) => entry.reason),
+    ['no holding'],
+  );
+  // 一部売却では平均取得価格も戻る。従前100株（平均1,000円）に
+  // 未受渡の買増し100株（1,200円）と受渡日なし売却50株があり、
+  // スナップショットは150株・平均1,100円。3/31基準日は買増しが
+  // まだ有効でなく売却だけが有効なため、50株・平均1,000円になる。
+  const partial = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 150,
+        averagePrice: 1100,
+      }],
+    },
+    trades: [
+      {
+        date: '2021-03-28',
+        settlementDate: '2021-04-01',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1200,
+      },
+      {
+        date: '2021-03-29',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 50,
+        unitPrice: 1300,
+      },
+    ],
+    events: [event],
+  });
+  assert.equal(partial.payments[0].eligibleQuantity, 50);
+  assert.equal(partial.payments[0].amount, 1500);
+  assert.equal(partial.payments[0].averageAcquisitionPrice, 1000);
+});
+
+test('基準日に売却だけが有効で保有を超える入力はエラーにする', () => {
+  // 未受渡買付（4/1受渡）より先に受渡日なし売却が有効になる
+  // 基準日では、対象株数が負になる入力であり、黙って0株に
+  // せず保有超過としてエラーにする。買付の受渡日以後の基準日
+  // だけなら相殺して0株になる（上のテスト）。
+  assert.throws(
+    () => estimateDividendPayments({
+      snapshot: { asOfDate: '2021-03-30', positions: [] },
+      trades: [
+        {
+          date: '2021-03-28',
+          settlementDate: '2021-04-01',
+          assetType: 'stock',
+          code: '8880',
+          name: 'ダミー商事',
+          side: 'buy',
+          quantity: 100,
+          unitPrice: 1000,
+        },
+        {
+          date: '2021-03-29',
+          assetType: 'stock',
+          code: '8880',
+          name: 'ダミー商事',
+          side: 'sell',
+          quantity: 100,
+          unitPrice: 1100,
+        },
+      ],
+      events: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      }],
+    }),
+    /sell quantity exceeds holding/,
+  );
+});

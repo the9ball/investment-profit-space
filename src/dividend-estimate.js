@@ -190,19 +190,21 @@ function stateForTrade(states, trade) {
 }
 
 /**
- * 起点スナップショットをまたぐ未受渡の株式取引を、受渡基準の
- * 保有状態へ戻すために逆向きに反映する。スナップショットは
- * 約定基準（未受渡の取引を含む）のため、買付は数量から除き
- * 平均取得価格を買付前の値へ戻し、売却は数量へ戻す。逆反映した
- * 取引は受渡日が基準日以前になった時点で通常どおり再適用する。
+ * 起点スナップショットに反映済みの株式取引のうち調整対象のものを、
+ * 未受渡取引の約定前の保有状態へ戻すために逆向きに反映する。
+ * スナップショットは約定基準（未受渡の取引を含む）のため、買付は
+ * 数量から除き平均取得価格を買付前の値へ戻し、売却は数量へ戻す。
+ * 逆反映した取引は、配当対象として有効になった時点で通常どおり
+ * 再適用する。
  */
-function reverseUnsettledTrade(state, trade) {
+function reverseSnapshotTrade(state, trade) {
   if (trade.side === 'buy') {
     if (trade.quantity > state.quantity) {
       throw new RangeError(
-        `snapshot quantity does not include unsettled buy for ` +
+        `snapshot quantity does not reconcile with the buy for ` +
           `${state.instrumentKey} on ${trade.date}; ` +
-          'snapshot must be on a trade-date basis',
+          'snapshot must be on a trade-date basis and trades ' +
+          'offsetting it up to the snapshot date must be included',
       );
     }
     const remaining = state.quantity - trade.quantity;
@@ -261,6 +263,7 @@ function applyDistribution(state, event) {
  *
  * スナップショットは asOfDate 時点の保有を約定基準で表す。すなわち
  * asOfDate までに約定した取引は、受渡日が asOfDate より後でも
+ * （受渡日省略時は約定日の翌日を受渡日とみなす）
  * 数量と平均取得価格に反映済みであり、asOfDate 以前の取引は
  * 再適用しない。保有残高CSVや証券会社の保有表示は通常この形である。
  * 受渡基準（未受渡の取引を含まない）の保有を渡すと、起点をまたぐ
@@ -434,15 +437,20 @@ function normalizeEvent(event, index) {
  * 決算日）を持つ。どちらも assetType、code（投信は null）、name、
  * source（出典）を持つ。
  *
- * 対象数量は、株式は受渡日が基準日以前の取引までを反映した保有株数
- * （受渡日がない取引は約定日が基準日より前のものだけを反映する）、
- * 投資信託は決算日の前日終了時点の保有口数とする。スナップショットは
- * 約定基準（asOfDate までの約定を未受渡分も含めて反映済み）であり、
- * 起点をまたぐ未受渡の株式取引（約定日が asOfDate 以前で受渡日が
- * asOfDate より後）は、受渡日が基準日以前になるまで対象株数から
- * 調整して除く（買付）／戻す（売却）。この調整には当該取引が
- * trades に含まれている必要があり、含まれていない未受渡取引は
- * 調整できない。未受渡の買付がスナップショットの数量に含まれて
+ * 対象数量は、株式は受渡日が基準日以前の取引までを反映した保有株数、
+ * 投資信託は決算日の前日終了時点の保有口数とする。株式取引の受渡日を
+ * 省略した場合は約定日の翌日を受渡日とみなす（約定日が基準日より前の
+ * ものだけを反映することと同等であり、受渡日ありの取引と混在しても
+ * よい）。スナップショットは約定基準（asOfDate までの約定を未受渡分も
+ * 含めて反映済み）であり、起点をまたぐ未受渡の株式取引（約定日が
+ * asOfDate 以前で、受渡日が asOfDate より後。受渡日省略時は約定日が
+ * asOfDate 当日のもの）は、配当対象として有効になるまで対象株数から
+ * 調整して除く（買付）／戻す（売却）。調整の際は、未受渡取引を相殺する
+ * 売却などで逆反映が成立しなくなることを避けるため、同じ銘柄で
+ * 未受渡取引以降に約定した asOfDate 以前の株式取引もいったん逆反映し、
+ * 有効になった時点で約定日順に再適用する。この調整には当該取引が
+ * trades に含まれている必要があり、含まれていない未受渡取引や相殺
+ * 取引は調整できない。未受渡の買付がスナップショットの数量に含まれて
  * いない入力は契約違反としてエラーにする。投資信託は
  * 個別元本（平均取得価額）と分配落ち後基準価額を比較し、個別元本を
  * 下回る部分を特別分配金として分け、個別元本をその分だけ引き下げる。
@@ -478,29 +486,56 @@ export function estimateDividendPayments(input) {
     throw new TypeError('trades must be an array');
   }
   const states = initialStates(snapshot);
+  // 取引が配当対象として有効になる日は、受渡日がある株式取引は
+  // 受渡日、受渡日がない株式取引は約定日の翌日（約定日が基準日より
+  // 前の場合だけ有効、と同等）、投資信託取引は約定日の翌日とする。
+  const isEffective = (trade, recordDate) =>
+    trade.assetType === 'stock' && trade.settlementDate !== null
+      ? trade.settlementDate <= recordDate
+      : trade.date < recordDate;
   // スナップショットは約定基準のため、起点以前の取引は反映済みで
   // 再適用しない。ただし起点をまたぐ未受渡の株式取引（約定日が
-  // asOfDate 以前で受渡日が asOfDate より後）は、受渡基準の配当
-  // 対象株数とはずれるため、初期状態から逆反映したうえで受渡日が
-  // 基準日以前になった時点で再適用する。受渡日がない株式取引と
-  // 投資信託取引は約定日基準で対象が決まるため調整は要らない。
-  const isUnsettledAtSnapshot = (trade) =>
-    trade.assetType === 'stock' &&
-    trade.date <= asOfDate &&
-    trade.settlementDate !== null &&
-    trade.settlementDate > asOfDate;
-  const normalizedTrades = trades
-    .map(normalizeTrade)
+  // asOfDate 以前で、起点時点でまだ有効でないもの）は、受渡基準の
+  // 配当対象株数とはずれるため、初期状態から逆反映したうえで有効に
+  // なった時点で再適用する。その際、未受渡の買付を相殺する売却の
+  // ように、同じ銘柄で未受渡取引以降に約定した起点以前の株式取引が
+  // スナップショットに反映済みだと、未受渡取引だけの逆反映が保有
+  // 超過で成立しない。そこで、それらの取引も調整対象に含めて
+  // いったん逆反映し、有効になった時点で約定日順に再適用する。
+  const allTrades = trades.map(normalizeTrade);
+  const earliestUnsettledDate = new Map();
+  for (const trade of allTrades) {
+    if (
+      trade.assetType === 'stock' &&
+      trade.date <= asOfDate &&
+      !isEffective(trade, asOfDate)
+    ) {
+      const current = earliestUnsettledDate.get(trade.instrumentKey);
+      if (current === undefined || trade.date < current) {
+        earliestUnsettledDate.set(trade.instrumentKey, trade.date);
+      }
+    }
+  }
+  const isAdjustmentTrade = (trade) => {
+    const earliest = earliestUnsettledDate.get(trade.instrumentKey);
+    return (
+      trade.assetType === 'stock' &&
+      trade.date <= asOfDate &&
+      earliest !== undefined &&
+      trade.date >= earliest
+    );
+  };
+  const normalizedTrades = allTrades
     .map((trade, index) => ({ trade, index }))
     .filter(({ trade }) =>
-      trade.date > asOfDate || isUnsettledAtSnapshot(trade));
+      trade.date > asOfDate || isAdjustmentTrade(trade));
   const normalizedEvents = events
     .map(normalizeEvent)
     .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
 
   // 逆反映は約定の適用順（約定日順、同じ日は買付先行）の逆順に行う。
   normalizedTrades
-    .filter(({ trade }) => isUnsettledAtSnapshot(trade))
+    .filter(({ trade }) => isAdjustmentTrade(trade))
     .sort((a, b) =>
       b.trade.date.localeCompare(a.trade.date) ||
       (a.trade.side === b.trade.side
@@ -509,20 +544,14 @@ export function estimateDividendPayments(input) {
           ? -1
           : 1))
     .forEach(({ trade }) => {
-      reverseUnsettledTrade(stateForTrade(states, trade), trade);
+      reverseSnapshotTrade(stateForTrade(states, trade), trade);
     });
 
   // イベントごとに、その時点で配当対象として効いている取引を
-  // 取り出して約定日順（同じ日は買付先行）に再生する。株式は
-  // 受渡日が基準日以前の取引、受渡日がない株式取引と投資信託取引は
-  // 約定日が基準日・決算日より前の取引が効いているものとする。
+  // 取り出して約定日順（同じ日は買付先行）に再生する。
   // 受渡日が同じでも約定日が違う売買は約定日順に処理されるため、
   // 全売却後の買い戻しで平均取得価格が誤って平均化されない。
   const pendingTrades = [...normalizedTrades];
-  const isEffective = (trade, recordDate) =>
-    trade.assetType === 'stock' && trade.settlementDate !== null
-      ? trade.settlementDate <= recordDate
-      : trade.date < recordDate;
 
   const payments = [];
   const skipped = [];
