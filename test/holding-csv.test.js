@@ -196,6 +196,36 @@ test('実現損益CSV: 売却・解約以外の行は警告に回す', () => {
   });
 });
 
+test('実現損益CSV: 数量が読めない行と負の行は警告に回す', () => {
+  const stockHeader =
+    '約定日,受渡日,銘柄コード,銘柄名,口座,信用区分,取引,数量[株],売却/決済単価[円],売却/決済額[円],平均取得価額[円],実現損益[円]';
+  for (const quantity of ['-100', '-', '', 'abc', '0', '0.0']) {
+    const csv = [
+      stockHeader,
+      `"2024/02/05","2024/02/07","8880","ダミー商事","特定","-","売付","${quantity}","1,200.0","120,000","1,000.00","20,000"`,
+      '"2024/03/04","2024/03/06","8880","ダミー商事","特定","-","売付","50","900.0","45,000","1,000.00","10,000"',
+    ].join('\r\n');
+    const result = parseRealizedPlCsv(csv);
+    assert.equal(result.records.length, 1, `quantity=${quantity}`);
+    assert.equal(result.warnings.length, 1, `quantity=${quantity}`);
+    assert.equal(result.warnings[0].line, 2);
+    assert.deepEqual(summarizeRealizedPl(result.records, 2024), {
+      realizedPl: 10000,
+      recordCount: 1,
+      unknownCount: 0,
+    });
+  }
+  const fundCsv = [
+    '約定日,受渡日,ファンド名,分配金,口座,取引,数量[口],為替レート［円］,解約単価［円］,解約額［円］,平均取得価額［円］,実現損益［円］',
+    '"2024/2/5","2024/2/9","ダミー投信Ｂ","再投資型","特定","解約","-20,000","-","12,000","24,000","10,000.00","4,000"',
+    '"2024/3/5","2024/3/11","ダミー投信Ｂ","再投資型","特定","解約","10,000","-","12,000","12,000","10,000.00","2,000"',
+  ].join('\r\n');
+  const fund = parseRealizedPlCsv(fundCsv);
+  assert.equal(fund.records.length, 1);
+  assert.equal(fund.warnings.length, 1);
+  assert.match(fund.warnings[0].reason, /negative quantity/);
+});
+
 test('保有CSVでも壊れた引用符はエラーにする', () => {
   const csv = [
     '銘柄コード,銘柄名,保有数量［株］,平均取得価額［円］,現在値［円］',

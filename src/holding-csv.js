@@ -477,7 +477,9 @@ function headerMatches(row, header) {
  * 実現損益は、年間利益の恒等式では売却額と期首・期末評価額を通じて
  * 上昇価値側に既に含まれている。そのため実現損益を年間合計へ別途
  * 加算すると二重計上になる。ここでの明細は、上昇価値の内訳表示や
- * 検算に使うためのものである。口座区分は読み捨てる。
+ * 検算に使うためのものである。口座区分は読み捨てる。数量が
+ * 読めない・0以下の行と、売却・解約以外の行は取り込まず、
+ * 行番号付きの警告に回す。
  *
  * @param {string|ArrayBuffer|Uint8Array} input CSVの文字列またはバイト列
  * @returns {{format: string, encoding: string, records: Array<object>,
@@ -518,13 +520,29 @@ export function parseRealizedPlCsv(input) {
       });
       continue;
     }
+    const quantity = parseQuantity(row[isFund ? 6 : 7]);
+    if (quantity === null || quantity <= 0) {
+      // 数量が読めない・0以下の明細は集計に入れず、後続の正常な行を
+      // 巻き込まないよう行番号付き警告にして飛ばす。売却・解約の
+      // 明細で数量0は通常あり得ないため、保有残高（数量0を許す）
+      // とは分けて扱う。
+      warnings.push({
+        line,
+        reason: quantity === null
+          ? 'unreadable quantity'
+          : quantity < 0
+            ? 'negative quantity'
+            : 'zero quantity',
+      });
+      continue;
+    }
     const record = {
       date: parseDate(row[0], `line ${line} date`),
       settlementDate: parseDate(row[1], `line ${line} settlementDate`),
       assetType: isFund ? 'fund' : 'stock',
       code: isFund ? null : (row[2] ?? '').trim() || null,
       name: (row[isFund ? 2 : 3] ?? '').trim(),
-      quantity: parseNumber(row[isFund ? 6 : 7], `line ${line} quantity`),
+      quantity,
       salePrice: parseNumber(row[isFund ? 8 : 8], `line ${line} salePrice`),
       saleAmount: parseNumber(row[isFund ? 9 : 9], `line ${line} saleAmount`),
       averageAcquisitionPrice: parseNumber(

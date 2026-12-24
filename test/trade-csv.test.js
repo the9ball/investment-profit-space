@@ -135,9 +135,24 @@ test('楽天投信形式: 外貨建ての行は警告に回す', () => {
   const result = parseTradeCsv(csv);
   assert.equal(result.trades.length, 0);
   assert.equal(result.warnings.length, 4);
-  for (const warning of result.warnings) {
-    assert.match(warning.reason, /unsupported currency/);
+  assert.match(result.warnings[0].reason, /unsupported currency: USドル/);
+  // 決済通貨が円の行は、為替レート／現地通貨の値で除外したことが
+  // 分かる理由にする（「unsupported currency: 円」にしない）。
+  for (const warning of result.warnings.slice(1)) {
+    assert.match(warning.reason, /foreign-currency fund/);
+    assert.doesNotMatch(warning.reason, /unsupported currency: 円/);
   }
+});
+
+test('楽天投信形式: 為替レートと現地通貨の受付金額が0の円建て行は取り込む', () => {
+  const csv = [
+    '約定日,受渡日,ファンド名,分配金,口座,取引,買付方法,数量［口］,単価,経費,為替レート,受付金額[現地通貨],受渡金額/(ポイント利用)[円],決済通貨',
+    '"2021/2/3","2021/2/8","ダミー投信Ｂ","再投資型","特定","買付","","10,000","10,000","0","0","0","10,000","円"',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.warnings.length, 0);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0].unitPrice, 10000);
 });
 
 test('SBI形式: 債券などの買付を投信にしない', () => {
