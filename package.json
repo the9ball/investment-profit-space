@@ -1,0 +1,1 @@
+{"description":"株式・投資信託の配当・分配金と上昇価値による利益を、追加購入分を含めずに見る目安ツールの計算コア","engines":{"node":">=20"},"license":"MIT","name":"investment-profit-space","scripts":{"test":"node --test"},"type":"module","version":"0.1.0"}
