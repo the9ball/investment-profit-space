@@ -10,6 +10,9 @@
  *
  * 口座区分（特定口座、NISA口座など）は扱わず、同じ銘柄は口座と
  * 証券会社をまたいで合算する。税金・手数料は考慮外の概算である。
+ * 株式分割・併合は反映できないため、分割・併合があった銘柄は
+ * スナップショットを取り直すか、数量と平均取得価格を比率に合わせて
+ * 手入力で補正する必要がある（docs/design.md の制約を参照）。
  */
 
 import { instrumentKey } from './trade-csv.js';
@@ -71,8 +74,16 @@ function normalizeTrade(trade, index) {
   if (trade.side !== 'buy' && trade.side !== 'sell') {
     throw new TypeError(`${name}.side must be 'buy' or 'sell'`);
   }
+  const date = requireDate(trade.date, `${name}.date`);
+  const settlementDate = trade.settlementDate
+    ? requireDate(trade.settlementDate, `${name}.settlementDate`)
+    : null;
+  if (settlementDate !== null && settlementDate < date) {
+    throw new TypeError(`${name}.settlementDate must not be before date`);
+  }
   return {
-    date: requireDate(trade.date, `${name}.date`),
+    date,
+    settlementDate,
     assetType: trade.assetType,
     code: trade.code ?? null,
     name: trade.name ?? '',
@@ -123,6 +134,92 @@ function withAcquisitionCost(state) {
   };
 }
 
+
+function sortTradesByDate(trades) {
+  // 同じ日の売買は入力順によらず買付を先に処理する（同日に買って
+  // 売る場合に、売却が先に来て保有超過で失敗しないため）。
+  return trades
+    .map((trade, index) => ({ trade, index }))
+    .sort((a, b) =>
+      a.trade.date.localeCompare(b.trade.date) ||
+      (a.trade.side === b.trade.side
+        ? a.index - b.index
+        : a.trade.side === 'buy'
+          ? -1
+          : 1))
+    .map(({ trade }) => trade);
+}
+
+function initialStates(snapshot) {
+  const states = new Map();
+  snapshot.positions.forEach((position, index) => {
+    const normalized = normalizePosition(position, index);
+    const existing = states.get(normalized.instrumentKey);
+    if (existing) {
+      // 同じ銘柄が複数行あっても合算する（口座区分を扱わないため）。
+      const totalQuantity = existing.quantity + normalized.quantity;
+      existing.averagePrice =
+        existing.averagePrice === null || normalized.averagePrice === null
+          ? null
+          : totalQuantity === 0
+            ? null
+            : (existing.quantity * existing.averagePrice +
+                normalized.quantity * normalized.averagePrice) / totalQuantity;
+      existing.quantity = totalQuantity;
+    } else {
+      states.set(normalized.instrumentKey, normalized);
+    }
+  });
+  return states;
+}
+
+function stateForTrade(states, trade) {
+  let state = states.get(trade.instrumentKey);
+  if (!state) {
+    state = {
+      assetType: trade.assetType,
+      code: trade.code,
+      name: trade.name,
+      instrumentKey: trade.instrumentKey,
+      quantity: 0,
+      averagePrice: null,
+    };
+    states.set(trade.instrumentKey, state);
+  }
+  return state;
+}
+
+/**
+ * 投信分配金を個別元本へ反映し、普通／特別の内訳を返す。
+ * 保有がない、または株式イベントの場合は何もしない。
+ */
+function applyDistribution(state, event) {
+  const averagePrice = state ? state.averagePrice : null;
+  let ordinaryPerUnit = event.amountPerUnit;
+  let specialPerUnit = 0;
+  let splitUnknown = false;
+  if (event.assetType !== 'fund' || !state || state.quantity === 0) {
+    return { ordinaryPerUnit, specialPerUnit, splitUnknown, averagePrice };
+  }
+  if (averagePrice === null || event.navAfterDistribution === null) {
+    splitUnknown = true;
+    // 内訳が分からない分配があった時点で個別元本は不明になる。
+    // 以降の分配でも内訳不明として扱い、無印で誤判定しない。
+    // 分配金0円では特別分配は生じ得ないため不明化しない。
+    if (event.amountPerUnit > 0) {
+      state.averagePrice = null;
+    }
+  } else if (event.navAfterDistribution < averagePrice) {
+    specialPerUnit = Math.min(
+      event.amountPerUnit,
+      averagePrice - event.navAfterDistribution,
+    );
+    ordinaryPerUnit = event.amountPerUnit - specialPerUnit;
+    state.averagePrice = averagePrice - specialPerUnit;
+  }
+  return { ordinaryPerUnit, specialPerUnit, splitUnknown, averagePrice };
+}
+
 /**
  * 開始スナップショットと取引明細から保有状態を復元する。
  *
@@ -136,6 +233,9 @@ function withAcquisitionCost(state) {
  *   開始スナップショット（手入力想定）。positions は assetType、code
  *   （投信は null）、name、quantity、averagePrice を持つ
  * @param {Array<object>} [input.trades=[]] 共通形式の取引明細
+ * @param {Array<object>} [input.events=[]] 単価イベント。投資信託の
+ *   特別分配金による個別元本の引き下げを保有状態へ反映するために
+ *   渡す。渡さない場合、取得総額は元本調整前の額になる
  * @returns {{stateAt: Function, stateBefore: Function, statesAt: Function}}
  *   stateAt(date, instrument) は date 時点（その日の取引反映後）、
  *   stateBefore(date, instrument) は date の前日終了時点の保有状態。
@@ -144,7 +244,7 @@ function withAcquisitionCost(state) {
  */
 export function createHoldingTimeline(input) {
   requireObject(input, 'input');
-  const { snapshot, trades = [] } = input;
+  const { snapshot, trades = [], events = [] } = input;
   requireObject(snapshot, 'snapshot');
   const asOfDate = requireDate(snapshot.asOfDate, 'snapshot.asOfDate');
   if (!Array.isArray(snapshot.positions)) {
@@ -153,53 +253,64 @@ export function createHoldingTimeline(input) {
   if (!Array.isArray(trades)) {
     throw new TypeError('trades must be an array');
   }
-  const initial = new Map();
-  snapshot.positions.forEach((position, index) => {
-    const normalized = normalizePosition(position, index);
-    const existing = initial.get(normalized.instrumentKey);
-    if (existing) {
-      // 同じ銘柄が複数行あっても合算する（口座区分を扱わないため）。
-      const totalQuantity = existing.quantity + normalized.quantity;
-      existing.averagePrice =
-        existing.averagePrice === null || normalized.averagePrice === null
-          ? null
-          : totalQuantity === 0
-            ? null
-            : (existing.quantity * existing.averagePrice +
-                normalized.quantity * normalized.averagePrice) / totalQuantity;
-      existing.quantity = totalQuantity;
-    } else {
-      initial.set(normalized.instrumentKey, normalized);
-    }
-  });
-  const sortedTrades = trades
-    .map(normalizeTrade)
-    .filter((trade) => trade.date > asOfDate)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  if (!Array.isArray(events)) {
+    throw new TypeError('events must be an array');
+  }
+  const initial = initialStates(snapshot);
+  const sortedTrades = sortTradesByDate(
+    trades.map(normalizeTrade).filter((trade) => trade.date > asOfDate),
+  );
+  const sortedEvents = events
+    .map(normalizeEvent)
+    .filter((event) => event.recordDate > asOfDate)
+    .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
 
   function buildStates(upToDate, inclusive) {
     const states = new Map(
       [...initial].map(([key, state]) => [key, cloneState(state)]),
     );
-    for (const trade of sortedTrades) {
-      if (inclusive ? trade.date > upToDate : trade.date >= upToDate) {
-        break;
+    // 取引（約定日）と投信分配イベント（決算日）を時系列に再生する。
+    // 決算日当日の取引は分配対象に含めないため、同じ日では
+    // イベントを先に処理し、特別分配金で個別元本を引き下げてから
+    // 当日の売買を反映する。
+    const items = [
+      ...sortedTrades
+        .filter((trade) =>
+          inclusive ? trade.date <= upToDate : trade.date < upToDate)
+        .map((trade, index) => ({
+          date: trade.date, priority: 1, index, trade,
+        })),
+      ...sortedEvents
+        .filter((event) =>
+          inclusive
+            ? event.recordDate <= upToDate
+            : event.recordDate < upToDate)
+        .map((event, index) => ({
+          date: event.recordDate, priority: 0, index, event,
+        })),
+    ].sort((a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.priority - b.priority ||
+      a.index - b.index);
+    for (const item of items) {
+      if (item.event) {
+        applyDistribution(states.get(item.event.instrumentKey), item.event);
+      } else {
+        applyTrade(stateForTrade(states, item.trade), item.trade);
       }
-      let state = states.get(trade.instrumentKey);
-      if (!state) {
-        state = {
-          assetType: trade.assetType,
-          code: trade.code,
-          name: trade.name,
-          instrumentKey: trade.instrumentKey,
-          quantity: 0,
-          averagePrice: null,
-        };
-        states.set(trade.instrumentKey, state);
-      }
-      applyTrade(state, trade);
     }
     return states;
+  }
+
+  function emptyState(instrument, key) {
+    return withAcquisitionCost({
+      assetType: instrument.assetType,
+      code: instrument.code ?? null,
+      name: instrument.name ?? '',
+      instrumentKey: key,
+      quantity: 0,
+      averagePrice: null,
+    });
   }
 
   function stateAt(date, instrument) {
@@ -209,17 +320,7 @@ export function createHoldingTimeline(input) {
     }
     const key = instrumentKey(instrument);
     const state = buildStates(date, true).get(key);
-    if (!state) {
-      return withAcquisitionCost({
-        assetType: instrument.assetType,
-        code: instrument.code ?? null,
-        name: instrument.name ?? '',
-        instrumentKey: key,
-        quantity: 0,
-        averagePrice: null,
-      });
-    }
-    return withAcquisitionCost(cloneState(state));
+    return state ? withAcquisitionCost(cloneState(state)) : emptyState(instrument, key);
   }
 
   function stateBefore(date, instrument) {
@@ -229,17 +330,7 @@ export function createHoldingTimeline(input) {
     }
     const key = instrumentKey(instrument);
     const state = buildStates(date, false).get(key);
-    if (!state) {
-      return withAcquisitionCost({
-        assetType: instrument.assetType,
-        code: instrument.code ?? null,
-        name: instrument.name ?? '',
-        instrumentKey: key,
-        quantity: 0,
-        averagePrice: null,
-      });
-    }
-    return withAcquisitionCost(cloneState(state));
+    return state ? withAcquisitionCost(cloneState(state)) : emptyState(instrument, key);
   }
 
   function statesAt(date) {
@@ -283,6 +374,9 @@ function normalizeEvent(event, index) {
     paymentDate: event.paymentDate
       ? requireDate(event.paymentDate, `${name}.paymentDate`)
       : recordDate,
+    // 支払日を省略した場合は基準日・決算日で代用し、その旨を印す。
+    // 計上年が実際の受取年とずれることがあるため、利用側で区別する。
+    paymentDateEstimated: !event.paymentDate,
     amountPerUnit,
     navAfterDistribution,
     source: event.source ?? 'public-estimate',
@@ -300,7 +394,9 @@ function normalizeEvent(event, index) {
  * 決算日）を持つ。どちらも assetType、code（投信は null）、name、
  * source（出典）を持つ。
  *
- * 対象数量は基準日・決算日の前日終了時点の保有数量とする。投資信託は
+ * 対象数量は、株式は受渡日が基準日以前の取引までを反映した保有株数
+ * （受渡日がない取引は約定日が基準日より前のものだけを反映する）、
+ * 投資信託は決算日の前日終了時点の保有口数とする。投資信託は
  * 個別元本（平均取得価額）と分配落ち後基準価額を比較し、個別元本を
  * 下回る部分を特別分配金として分け、個別元本をその分だけ引き下げる。
  * 個別元本または分配落ち後基準価額が不明な場合は、内訳を分けず全額を
@@ -309,13 +405,16 @@ function normalizeEvent(event, index) {
  * 戻り値の明細は既存の配当明細形式（paymentDate、kind、
  * eligibleQuantity、amountPerUnit、amount）に、推定であることを示す
  * estimated、source、recordDate、instrumentKey を加えたものである。
- * 保有数量が0のイベントは明細を作らず skipped に入れる。
+ * 保有数量が0のイベントは明細を作らず skipped に入れる。支払日を
+ * 省略した明細は paymentDateEstimated が true になる。戻り値の
+ * timeline は同じ入力で作った保有タイムラインで、特別分配金による
+ * 元本調整後の取得総額を取り出すために使える。
  *
  * @param {object} input
  * @param {object} input.snapshot 開始スナップショット
  * @param {Array<object>} [input.trades=[]] 共通形式の取引明細
  * @param {Array<object>} input.events 単価イベント
- * @returns {{payments: Array<object>, skipped: Array<object>}}
+ * @returns {{payments: Array<object>, skipped: Array<object>, timeline: object}}
  */
 export function estimateDividendPayments(input) {
   requireObject(input, 'input');
@@ -331,64 +430,54 @@ export function estimateDividendPayments(input) {
   if (!Array.isArray(trades)) {
     throw new TypeError('trades must be an array');
   }
-  const states = new Map();
-  snapshot.positions.forEach((position, index) => {
-    const normalized = normalizePosition(position, index);
-    const existing = states.get(normalized.instrumentKey);
-    if (existing) {
-      const totalQuantity = existing.quantity + normalized.quantity;
-      existing.averagePrice =
-        existing.averagePrice === null || normalized.averagePrice === null
-          ? null
-          : totalQuantity === 0
-            ? null
-            : (existing.quantity * existing.averagePrice +
-                normalized.quantity * normalized.averagePrice) / totalQuantity;
-      existing.quantity = totalQuantity;
-    } else {
-      states.set(normalized.instrumentKey, normalized);
-    }
-  });
-  const sortedTrades = trades
+  const states = initialStates(snapshot);
+  const normalizedTrades = trades
     .map(normalizeTrade)
-    .filter((trade) => trade.date > asOfDate)
-    .sort((a, b) => a.date.localeCompare(b.date));
+    .filter((trade) => trade.date > asOfDate);
   const normalizedEvents = events
     .map(normalizeEvent)
     .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
 
-  // 個別元本は特別分配金で引き下がり、その後の買い増しでは加重平均に
-  // 薄まる。取引とイベントを時系列に処理して状態を持ち回ることで、
-  // この相互作用を正しく扱う。
+  // イベントごとに、その時点で配当対象として効いている取引を
+  // 取り出して約定日順（同じ日は買付先行）に再生する。株式は
+  // 受渡日が基準日以前の取引、受渡日がない株式取引と投資信託取引は
+  // 約定日が基準日・決算日より前の取引が効いているものとする。
+  // 受渡日が同じでも約定日が違う売買は約定日順に処理されるため、
+  // 全売却後の買い戻しで平均取得価格が誤って平均化されない。
+  const pendingTrades = normalizedTrades.map((trade, index) => ({
+    trade,
+    index,
+  }));
+  const isEffective = (trade, recordDate) =>
+    trade.assetType === 'stock' && trade.settlementDate !== null
+      ? trade.settlementDate <= recordDate
+      : trade.date < recordDate;
+
   const payments = [];
   const skipped = [];
-  let tradeIndex = 0;
-
   for (const event of normalizedEvents) {
     if (event.recordDate <= asOfDate) {
       skipped.push({ event, reason: 'before snapshot' });
       continue;
     }
-    while (
-      tradeIndex < sortedTrades.length &&
-      sortedTrades[tradeIndex].date < event.recordDate
-    ) {
-      const trade = sortedTrades[tradeIndex];
-      tradeIndex += 1;
-      let state = states.get(trade.instrumentKey);
-      if (!state) {
-        state = {
-          assetType: trade.assetType,
-          code: trade.code,
-          name: trade.name,
-          instrumentKey: trade.instrumentKey,
-          quantity: 0,
-          averagePrice: null,
-        };
-        states.set(trade.instrumentKey, state);
+    const effective = [];
+    for (let i = pendingTrades.length - 1; i >= 0; i -= 1) {
+      if (isEffective(pendingTrades[i].trade, event.recordDate)) {
+        effective.push(pendingTrades[i]);
+        pendingTrades.splice(i, 1);
       }
-      applyTrade(state, trade);
     }
+    effective
+      .sort((a, b) =>
+        a.trade.date.localeCompare(b.trade.date) ||
+        (a.trade.side === b.trade.side
+          ? a.index - b.index
+          : a.trade.side === 'buy'
+            ? -1
+            : 1))
+      .forEach(({ trade }) => {
+        applyTrade(stateForTrade(states, trade), trade);
+      });
     const state = states.get(event.instrumentKey);
     if (!state || state.quantity === 0) {
       skipped.push({ event, reason: 'no holding' });
@@ -396,32 +485,12 @@ export function estimateDividendPayments(input) {
     }
     const basis = unitBasis(event.assetType);
     const totalAmount = (state.quantity * event.amountPerUnit) / basis;
-    const averagePrice = state.averagePrice;
-
-    let ordinaryPerUnit = event.amountPerUnit;
-    let specialPerUnit = 0;
-    let splitUnknown = false;
-    if (event.assetType === 'fund') {
-      if (averagePrice === null || event.navAfterDistribution === null) {
-        splitUnknown = true;
-        // 内訳が分からない分配があった時点で個別元本は不明になる。
-        // 以降の分配でも内訳不明として扱い、無印で誤判定しない。
-        // 分配金0円では特別分配は生じ得ないため不明化しない。
-        if (event.amountPerUnit > 0) {
-          state.averagePrice = null;
-        }
-      } else if (event.navAfterDistribution < averagePrice) {
-        specialPerUnit = Math.min(
-          event.amountPerUnit,
-          averagePrice - event.navAfterDistribution,
-        );
-        ordinaryPerUnit = event.amountPerUnit - specialPerUnit;
-        state.averagePrice = averagePrice - specialPerUnit;
-      }
-    }
+    const { ordinaryPerUnit, specialPerUnit, splitUnknown, averagePrice } =
+      applyDistribution(state, event);
 
     const base = {
       paymentDate: event.paymentDate,
+      paymentDateEstimated: event.paymentDateEstimated,
       eligibleQuantity: state.quantity,
       estimated: true,
       source: event.source,
@@ -451,5 +520,9 @@ export function estimateDividendPayments(input) {
       });
     }
   }
-  return { payments, skipped };
+  return {
+    payments,
+    skipped,
+    timeline: createHoldingTimeline({ snapshot, trades, events }),
+  };
 }

@@ -335,3 +335,227 @@ test('投信の分配金0円も普通区分の0円明細を作る', () => {
   assert.equal(payments[0].amount, 0);
   assert.equal(payments[0].eligibleQuantity, 10000);
 });
+
+test('株式配当は受渡日が基準日以前の取引だけを対象株数に数える', () => {
+  const event = {
+    assetType: 'stock',
+    code: '8880',
+    name: 'ダミー商事',
+    recordDate: '2021-03-31',
+    paymentDate: '2021-06-25',
+    amountPerUnit: 30,
+    source: 'dummy-public',
+  };
+  // 基準日直前の買い増しでも受渡しが基準日を過ぎれば対象外。
+  const buy = estimateDividendPayments({
+    snapshot,
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [event],
+  });
+  assert.equal(buy.payments[0].eligibleQuantity, 100);
+  assert.equal(buy.payments[0].amount, 3000);
+  // 全売却でも受渡しが基準日を過ぎれば配当対象に残る。
+  const sell = estimateDividendPayments({
+    snapshot,
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'sell',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [event],
+  });
+  assert.equal(sell.payments[0].eligibleQuantity, 100);
+  assert.equal(sell.payments[0].amount, 3000);
+  // 受渡しが基準日当日なら買い増し分も対象になる。
+  const settled = estimateDividendPayments({
+    snapshot,
+    trades: [{
+      date: '2021-03-29',
+      settlementDate: '2021-03-31',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [event],
+  });
+  assert.equal(settled.payments[0].eligibleQuantity, 200);
+});
+
+test('特別分配金後の取得総額は元本調整後の額になる', () => {
+  const events = [{
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+    settlementDate: '2021-03-15',
+    paymentDate: '2021-03-22',
+    amountPerUnit: 1000,
+    navAfterDistribution: 11500,
+    source: 'dummy-public',
+  }];
+  const fund = { assetType: 'fund', code: null, name: 'ダミー投信Ｂ' };
+  const timeline = createHoldingTimeline({ snapshot, trades: [], events });
+  const after = timeline.stateAt('2021-03-31', fund);
+  assert.equal(after.averagePrice, 11500);
+  assert.equal(after.acquisitionCost, 11500);
+  // 推定の戻り値の timeline でも同じ調整後の額が取れる。
+  const estimated = estimateDividendPayments({ snapshot, trades: [], events });
+  assert.equal(
+    estimated.timeline.stateAt('2021-03-31', fund).acquisitionCost,
+    11500,
+  );
+});
+
+test('同じ日の売買は入力順によらず買付を先に処理する', () => {
+  const emptySnapshot = { asOfDate: '2020-12-31', positions: [] };
+  const sameDay = [
+    {
+      date: '2021-02-01',
+      settlementDate: '2021-02-03',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'sell',
+      quantity: 100,
+      unitPrice: 1100,
+    },
+    {
+      date: '2021-02-01',
+      settlementDate: '2021-02-03',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1000,
+    },
+  ];
+  const timeline = createHoldingTimeline({
+    snapshot: emptySnapshot,
+    trades: sameDay,
+  });
+  const stock = { assetType: 'stock', code: '8880', name: 'ダミー商事' };
+  assert.equal(timeline.stateAt('2021-02-01', stock).quantity, 0);
+  const { payments, skipped } = estimateDividendPayments({
+    snapshot: emptySnapshot,
+    trades: sameDay,
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2021-03-31',
+      amountPerUnit: 30,
+      source: 'dummy-public',
+    }],
+  });
+  assert.equal(payments.length, 0);
+  assert.equal(skipped[0].reason, 'no holding');
+});
+
+test('支払日を省略した明細には代用の印が付く', () => {
+  const { payments } = estimateDividendPayments({
+    snapshot,
+    trades: [],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-12-31',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  const omitted = payments.find((p) => p.recordDate === '2021-12-31');
+  assert.equal(omitted.paymentDate, '2021-12-31');
+  assert.equal(omitted.paymentDateEstimated, true);
+  const given = payments.find((p) => p.recordDate === '2021-03-31');
+  assert.equal(given.paymentDateEstimated, false);
+});
+
+test('同じ受渡日でも約定日順に処理し、買い戻しで平均化しない', () => {
+  const { payments, timeline } = estimateDividendPayments({
+    snapshot,
+    trades: [
+      {
+        date: '2021-04-02',
+        settlementDate: '2021-04-03',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 2000,
+      },
+      {
+        date: '2021-04-01',
+        settlementDate: '2021-04-03',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 1500,
+      },
+    ],
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2021-04-30',
+      paymentDate: '2021-07-01',
+      amountPerUnit: 30,
+      source: 'dummy-public',
+    }],
+  });
+  assert.equal(payments[0].eligibleQuantity, 100);
+  assert.equal(payments[0].averageAcquisitionPrice, 2000);
+  const stock = { assetType: 'stock', code: '8880', name: 'ダミー商事' };
+  assert.equal(timeline.stateAt('2021-04-30', stock).averagePrice, 2000);
+});
+
+test('受渡日が約定日より前の取引はエラーにする', () => {
+  assert.throws(
+    () => estimateDividendPayments({
+      snapshot,
+      trades: [{
+        date: '2021-04-05',
+        settlementDate: '2021-03-31',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1200,
+      }],
+      events: [],
+    }),
+    /settlementDate/,
+  );
+});

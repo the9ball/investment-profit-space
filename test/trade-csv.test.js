@@ -113,3 +113,33 @@ test('SBI形式: 取消行は取り込まず警告にし、コード欠落の株
   assert.equal(result.warnings.length, 1);
   assert.equal(result.trades[0].assetType, 'stock');
 });
+
+test('壊れた引用符はエラーにする', () => {
+  const csv = [
+    '約定日,受渡日,銘柄コード,銘柄名,市場名称,口座区分,取引区分,売買区分,信用区分,弁済期限,数量［株］,単価［円］,手数料［円］,税金等［円］,諸費用［円］,税区分,受渡金額［円］',
+    '"2021/2/3","2021/2/5","8880","ダミー商事","東証","特定","現物","買付","-","-","10"0,"1,000.0","0","0","0","-","100,000"',
+  ].join('\r\n');
+  assert.throws(() => parseTradeCsv(csv), /malformed quoted/);
+});
+
+test('楽天投信形式: 外貨建ての行は警告に回す', () => {
+  const csv = [
+    '約定日,受渡日,ファンド名,分配金,口座,取引,買付方法,数量［口］,単価,経費,為替レート,受付金額[現地通貨],受渡金額/(ポイント利用)[円],決済通貨',
+    '"2021/2/3","2021/2/8","ダミー投信Ｂ","再投資型","特定","買付","","10,000","100","0","110","100","11,000","USドル"',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.trades.length, 0);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0].reason, /unsupported currency/);
+});
+
+test('SBI形式: 債券などの買付を投信にしない', () => {
+  const csv = [
+    '約定日,銘柄,銘柄コード,市場,取引,期限,預り,課税,約定数量,約定単価,手数料/諸経費等,税額,受渡日,受渡金額/決済損益',
+    '"2021/01/08","ダミー債券",,"--",国内債券買付,"--"," 特定 ","--",100,1000,--,--,"2021/01/12",100000',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.trades.length, 0);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0].reason, /unsupported transaction/);
+});

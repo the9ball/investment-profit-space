@@ -2,13 +2,14 @@
  * 保有残高CSVと実現損益CSVのパーサ（PoC）。
  *
  * 対応形式は、ダミー化されたサンプルで確認した次の形式である。
- * 証券会社の対応はファイル名と列構成からの推定であり、未確認である。
+ * 証券会社の対応はユーザー確認済みで、形式の判定はファイル名では
+ * なくCSVの中身（ヘッダー行と列構成）で行う。
  *
- * - SBI証券の保有証券一覧と推定される形式（Shift_JIS、セクション形式）
- * - 楽天証券の保有残高（国内株式）と推定される形式
+ * - SBI証券の保有証券一覧（Shift_JIS、セクション形式）
+ * - 楽天証券の保有残高（国内株式）
  *   （UTF-8、口座ごとのセクションで列構成が変わる）
- * - 楽天証券の保有残高（投資信託）と推定される形式（UTF-8）
- * - 楽天証券の実現損益（国内株式・投資信託）と推定される形式（UTF-8）
+ * - 楽天証券の保有残高（投資信託）（UTF-8）
+ * - 楽天証券の実現損益（国内株式・投資信託）（UTF-8）
  *
  * 保有残高は開始スナップショットとして使う。ファイル内に基準日が
  * ないため、取り込み側が asOfDate を指定する。口座区分（特定口座、
@@ -43,6 +44,7 @@ function parseCsvRows(text) {
   let row = [];
   let field = '';
   let quoted = false;
+  let afterQuote = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (quoted) {
@@ -52,13 +54,22 @@ function parseCsvRows(text) {
           i += 1;
         } else {
           quoted = false;
+          afterQuote = true;
         }
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field === '') {
+    } else if (afterQuote && ch !== ',' && ch !== '\n' && ch !== '\r') {
+      // 閉じ引用符の直後に文字が続く壊れた引用（"10"0 など）は
+      // 黙って連結せずエラーにする。
+      throw new TypeError('malformed quoted field in CSV');
+    } else if (ch === '"') {
+      if (field !== '') {
+        throw new TypeError('malformed quoted field in CSV');
+      }
       quoted = true;
     } else if (ch === ',') {
+      afterQuote = false;
       row.push(field);
       field = '';
     } else if (ch === '\n' || ch === '\r') {
@@ -67,6 +78,7 @@ function parseCsvRows(text) {
       }
       row.push(field);
       field = '';
+      afterQuote = false;
       rows.push(row);
       row = [];
     } else {
@@ -96,6 +108,15 @@ function parseNumber(value, name) {
     throw new TypeError(`${name} must be a number`);
   }
   return number;
+}
+
+function parseQuantity(value) {
+  try {
+    return parseNumber(value, 'quantity');
+  } catch {
+    // 数値でない数量は全体を止めず、警告に回すため null とする。
+    return null;
+  }
 }
 
 function requireDate(value, name) {
@@ -130,6 +151,10 @@ function parseDate(value, name) {
 function mergePositions(positions) {
   const merged = new Map();
   for (const position of positions) {
+    // 合算で負の数量が隠れないよう、合算前に行ごとに検証する。
+    if (!(position.quantity >= 0)) {
+      throw new TypeError('position quantity must be non-negative');
+    }
     const key = position.instrumentKey;
     const existing = merged.get(key);
     if (!existing) {
@@ -165,9 +190,11 @@ function columnIndex(row, names) {
 
 function parseSbiHoldings(rows) {
   const positions = [];
+  const warnings = [];
   let mode = null;
   let columns = null;
-  for (const row of rows) {
+  for (const [rowIndex, row] of rows.entries()) {
+    const line = rowIndex + 1;
     const cells = row.map((cell) => cell.trim());
     if (cells[0] === '銘柄コード' && cells.includes('保有株数')) {
       mode = 'stock';
@@ -195,30 +222,52 @@ function parseSbiHoldings(rows) {
       continue;
     }
     const name = cells[columns.name] ?? '';
-    const quantity = parseNumber(cells[columns.quantity], 'quantity');
-    if (!name || quantity === null) {
+    const code = columns.code >= 0 ? cells[columns.code] || null : null;
+    const quantity = parseQuantity(cells[columns.quantity]);
+    if (!name && !code && quantity === null) {
+      // セクション見出しや合計行で明細が終わる。
       mode = null;
       columns = null;
       continue;
     }
+    if (!name || quantity === null || quantity < 0) {
+      // 明細らしい行の数量が読めない・負の場合は、後続の銘柄を
+      // 巻き込まず、この行だけを行番号付き警告にして飛ばす。
+      warnings.push({
+        line,
+        reason: quantity !== null && quantity < 0
+          ? 'negative quantity'
+          : 'unreadable quantity',
+      });
+      continue;
+    }
+    const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');
+    const currentPrice = parseNumber(cells[columns.currentPrice], 'currentPrice');
+    if ((averagePrice !== null && averagePrice < 0) ||
+        (currentPrice !== null && currentPrice < 0)) {
+      warnings.push({ line, reason: 'negative price' });
+      continue;
+    }
     positions.push(makePosition({
       assetType: mode,
-      code: columns.code >= 0 ? cells[columns.code] || null : null,
+      code,
       name,
       quantity,
-      averagePrice: parseNumber(cells[columns.averagePrice], 'averagePrice'),
-      currentPrice: parseNumber(cells[columns.currentPrice], 'currentPrice'),
+      averagePrice,
+      currentPrice,
     }));
   }
-  return positions.length > 0
-    ? { format: 'sbi-holdings', positions }
+  return positions.length > 0 || warnings.length > 0
+    ? { format: 'sbi-holdings', positions, warnings }
     : null;
 }
 
 function parseRakutenStockHoldings(rows) {
   const positions = [];
+  const warnings = [];
   let columns = null;
-  for (const row of rows) {
+  for (const [rowIndex, row] of rows.entries()) {
+    const line = rowIndex + 1;
     const cells = row.map((cell) => cell.trim());
     if (cells[0] === '銘柄コード' && cells.includes('保有数量［株］')) {
       columns = {
@@ -234,12 +283,28 @@ function parseRakutenStockHoldings(rows) {
       continue;
     }
     const code = cells[columns.code] ?? '';
-    const quantity = parseNumber(cells[columns.quantity], 'quantity');
-    if (!code || quantity === null) {
+    const quantity = parseQuantity(cells[columns.quantity]);
+    if (!code) {
       // 合計行やセクション見出しで明細が終わる。
       if (cells.some((cell) => cell.includes('合計'))) {
         columns = null;
       }
+      continue;
+    }
+    if (quantity === null || quantity < 0) {
+      warnings.push({
+        line,
+        reason: quantity !== null && quantity < 0
+          ? 'negative quantity'
+          : 'unreadable quantity',
+      });
+      continue;
+    }
+    const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');
+    const currentPrice = parseNumber(cells[columns.currentPrice], 'currentPrice');
+    if ((averagePrice !== null && averagePrice < 0) ||
+        (currentPrice !== null && currentPrice < 0)) {
+      warnings.push({ line, reason: 'negative price' });
       continue;
     }
     positions.push(makePosition({
@@ -247,12 +312,12 @@ function parseRakutenStockHoldings(rows) {
       code,
       name: cells[columns.name] ?? '',
       quantity,
-      averagePrice: parseNumber(cells[columns.averagePrice], 'averagePrice'),
-      currentPrice: parseNumber(cells[columns.currentPrice], 'currentPrice'),
+      averagePrice,
+      currentPrice,
     }));
   }
-  return positions.length > 0
-    ? { format: 'rakuten-stock-holdings', positions }
+  return positions.length > 0 || warnings.length > 0
+    ? { format: 'rakuten-stock-holdings', positions, warnings }
     : null;
 }
 
@@ -272,14 +337,29 @@ function parseRakutenFundHoldings(rows) {
     currentPrice: columnIndex(header, ['基準価額[円]']),
   };
   const positions = [];
-  for (const row of rows.slice(headerIndex + 1)) {
+  const warnings = [];
+  for (const [offset, row] of rows.slice(headerIndex + 1).entries()) {
+    const line = headerIndex + offset + 2;
     const cells = row.map((cell) => cell.trim());
     const name = cells[columns.name] ?? '';
     if (!name || name === 'ファンド' || name === '合計' || name.endsWith('合計')) {
       continue;
     }
-    const quantity = parseNumber(cells[columns.quantity], 'quantity');
-    if (quantity === null) {
+    const quantity = parseQuantity(cells[columns.quantity]);
+    if (quantity === null || quantity < 0) {
+      warnings.push({
+        line,
+        reason: quantity !== null && quantity < 0
+          ? 'negative quantity'
+          : 'unreadable quantity',
+      });
+      continue;
+    }
+    const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');
+    const currentPrice = parseNumber(cells[columns.currentPrice], 'currentPrice');
+    if ((averagePrice !== null && averagePrice < 0) ||
+        (currentPrice !== null && currentPrice < 0)) {
+      warnings.push({ line, reason: 'negative price' });
       continue;
     }
     positions.push(makePosition({
@@ -287,13 +367,11 @@ function parseRakutenFundHoldings(rows) {
       code: null,
       name,
       quantity,
-      averagePrice: parseNumber(cells[columns.averagePrice], 'averagePrice'),
-      currentPrice: parseNumber(cells[columns.currentPrice], 'currentPrice'),
+      averagePrice,
+      currentPrice,
     }));
   }
-  return positions.length > 0
-    ? { format: 'rakuten-fund-holdings', positions }
-    : null;
+  return { format: 'rakuten-fund-holdings', positions, warnings };
 }
 
 /**
@@ -306,7 +384,9 @@ function parseRakutenFundHoldings(rows) {
  * @param {string|ArrayBuffer|Uint8Array} input CSVの文字列またはバイト列
  * @param {{asOfDate: string}} options 基準日（YYYY-MM-DD）
  * @returns {{format: string, encoding: string,
- *   snapshot: {asOfDate: string, positions: Array<object>}}}
+ *   snapshot: {asOfDate: string, positions: Array<object>},
+ *   warnings: Array<{line: number, reason: string}>}}
+ *   数量が読めない・負の明細行は取り込まず warnings に入れる
  */
 export function parseHoldingCsv(input, options) {
   if (options === null || typeof options !== 'object') {
@@ -326,6 +406,7 @@ export function parseHoldingCsv(input, options) {
     format: parsed.format,
     encoding,
     snapshot: { asOfDate, positions: mergePositions(parsed.positions) },
+    warnings: parsed.warnings,
   };
 }
 
@@ -424,6 +505,15 @@ export function parseRealizedPlCsv(input) {
         warnings.push({ line, reason: 'credit trade is out of scope' });
         continue;
       }
+    }
+    const transaction = (row[isFund ? 5 : 6] ?? '').trim();
+    if (transaction !== (isFund ? '解約' : '売付')) {
+      // 取消など売却・解約以外の行を実現損益として集計しない。
+      warnings.push({
+        line,
+        reason: `unsupported transaction: ${transaction}`,
+      });
+      continue;
     }
     const record = {
       date: parseDate(row[0], `line ${line} date`),

@@ -137,3 +137,87 @@ test('実現損益CSVを読み、年ごとに集計できる', () => {
   assert.equal(fund.records[0].realizedPl, 4000);
   assert.equal(fund.records[0].averageAcquisitionPrice, 10000);
 });
+
+test('SBI保有形式: 数量が読めない行は警告にし、後続の銘柄を残す', () => {
+  const csv = [
+    '株式（特定預り）',
+    '',
+    '銘柄コード,銘柄名称,保有株数,売却注文中,取得単価,現在値,取得金額,評価額,評価損益',
+    '"8880","ダミー商事",100,,1000,1200,100000,120000,+20000',
+    '"7770","ダミー電機",--,,1000,1200,0,0,0',
+    '"6660","ダミー製作所",50,,2000,2100,100000,105000,+5000',
+  ].join('\r\n');
+  const result = parseHoldingCsv(csv, { asOfDate: '2020-12-31' });
+  assert.equal(result.format, 'sbi-holdings');
+  assert.deepEqual(
+    result.snapshot.positions.map((p) => p.code),
+    ['8880', '6660'],
+  );
+  assert.equal(result.warnings.length, 1);
+  assert.equal(result.warnings[0].line, 5);
+});
+
+test('楽天保有形式: 数量が読めない行と負の数量は警告に回す', () => {
+  const stockCsv = [
+    '銘柄コード,銘柄名,保有数量［株］,平均取得価額［円］,現在値［円］',
+    '"8880","ダミー商事","100","1,000.00","1,200.0"',
+    '"8880","ダミー商事","-50","1,000.00","1,200.0"',
+    '"7770","ダミー電機","-","1,000.00","1,200.0"',
+  ].join('\r\n');
+  const stock = parseHoldingCsv(stockCsv, { asOfDate: '2020-12-31' });
+  // 負の数量が合算で隠れず、100株のままになる。
+  assert.equal(stock.snapshot.positions.length, 1);
+  assert.equal(stock.snapshot.positions[0].quantity, 100);
+  assert.equal(stock.warnings.length, 2);
+  assert.match(stock.warnings[0].reason, /negative/);
+  const fundCsv = [
+    '投資信託種別,口座区分,ファンド,分配金コース,保有数量[口],平均取得価額[円],基準価額[円]',
+    '"投資信託","特定","ダミー投信Ｂ","再投資型","-","10,000.00","11,000"',
+    '"投資信託","特定","ダミー投信Ｃ","再投資型","10,000","10,000.00","11,000"',
+  ].join('\r\n');
+  const fund = parseHoldingCsv(fundCsv, { asOfDate: '2020-12-31' });
+  assert.equal(fund.snapshot.positions.length, 1);
+  assert.equal(fund.warnings.length, 1);
+});
+
+test('実現損益CSV: 売却・解約以外の行は警告に回す', () => {
+  const csv = [
+    '約定日,受渡日,銘柄コード,銘柄名,口座,信用区分,取引,数量[株],売却/決済単価[円],売却/決済額[円],平均取得価額[円],実現損益[円]',
+    '"2024/02/05","2024/02/07","8880","ダミー商事","特定","-","売付","100","1,200.0","120,000","1,000.00","20,000"',
+    '"2024/02/06","2024/02/08","8880","ダミー商事","特定","-","取消","100","1,200.0","120,000","1,000.00","20,000"',
+  ].join('\r\n');
+  const result = parseRealizedPlCsv(csv);
+  assert.equal(result.records.length, 1);
+  assert.equal(result.warnings.length, 1);
+  assert.deepEqual(summarizeRealizedPl(result.records, 2024), {
+    realizedPl: 20000,
+    recordCount: 1,
+    unknownCount: 0,
+  });
+});
+
+test('保有CSVでも壊れた引用符はエラーにする', () => {
+  const csv = [
+    '銘柄コード,銘柄名,保有数量［株］,平均取得価額［円］,現在値［円］',
+    '"8880","ダミー商事","10"0,"1,000.00","1,200.0"',
+  ].join('\r\n');
+  assert.throws(
+    () => parseHoldingCsv(csv, { asOfDate: '2020-12-31' }),
+    /malformed quoted/,
+  );
+});
+
+test('数量が数値でない行と負の価格は警告に回す', () => {
+  const csv = [
+    '銘柄コード,銘柄名,保有数量［株］,平均取得価額［円］,現在値［円］',
+    '"8880","ダミー商事","abc","1,000.00","1,200.0"',
+    '"7770","ダミー電機","100","-1,000.00","1,200.0"',
+    '"6660","ダミー製作所","50","2,000.00","2,100.0"',
+  ].join('\r\n');
+  const result = parseHoldingCsv(csv, { asOfDate: '2020-12-31' });
+  assert.deepEqual(
+    result.snapshot.positions.map((p) => p.code),
+    ['6660'],
+  );
+  assert.equal(result.warnings.length, 2);
+});

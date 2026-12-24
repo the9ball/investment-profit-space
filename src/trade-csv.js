@@ -2,11 +2,12 @@
  * 証券会社の取引CSVパーサ（PoC）。
  *
  * 対応形式は、ダミー化されたサンプルで確認した次の3種である。
- * 証券会社の対応はファイル名と列構成からの推定であり、未確認である。
+ * 証券会社の対応はユーザー確認済みで、形式の判定はファイル名では
+ * なくCSVの中身（ヘッダー行と列構成）で行う。
  *
- * - SBI証券の約定履歴と推定される形式（Shift_JIS、前置き行あり）
- * - 楽天証券の投資信託取引履歴と推定される形式（UTF-8）
- * - 楽天証券の国内株式取引履歴と推定される形式（UTF-8）
+ * - SBI証券の約定履歴（Shift_JIS、前置き行あり）
+ * - 楽天証券の投資信託取引履歴（UTF-8）
+ * - 楽天証券の国内株式取引履歴（UTF-8）
  *
  * 口座区分（特定口座、NISA口座など）は当面扱わないため、列があっても
  * 読み捨てる。同じ銘柄は口座をまたいで合算する前提である。口座番号や
@@ -134,6 +135,7 @@ function parseCsvRows(text) {
   let row = [];
   let field = '';
   let quoted = false;
+  let afterQuote = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (quoted) {
@@ -143,13 +145,22 @@ function parseCsvRows(text) {
           i += 1;
         } else {
           quoted = false;
+          afterQuote = true;
         }
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field === '') {
+    } else if (afterQuote && ch !== ',' && ch !== '\n' && ch !== '\r') {
+      // 閉じ引用符の直後に文字が続く壊れた引用（"10"0 など）は
+      // 黙って連結せずエラーにする。
+      throw new TypeError('malformed quoted field in CSV');
+    } else if (ch === '"') {
+      if (field !== '') {
+        throw new TypeError('malformed quoted field in CSV');
+      }
       quoted = true;
     } else if (ch === ',') {
+      afterQuote = false;
       row.push(field);
       field = '';
     } else if (ch === '\n' || ch === '\r') {
@@ -158,6 +169,7 @@ function parseCsvRows(text) {
       }
       row.push(field);
       field = '';
+      afterQuote = false;
       rows.push(row);
       row = [];
     } else {
@@ -259,26 +271,30 @@ function parseSbi(rows) {
     const line = headerIndex + offset + 2;
     const transaction = (row[4] ?? '').trim();
     // 取消・訂正・信用取引は判別できないため取り込まず警告に回す。
+    // 債券など株式・投信以外の買付を投信と誤認しないよう、認識できる
+    // 取引名だけを取り込み、それ以外は警告に回す。
     let side = null;
+    let assetType = null;
     if (/取消|訂正|信用/.test(transaction)) {
       side = null;
-    } else if (/^(株式現物|投信.*)買/.test(transaction) || transaction.endsWith('買付')) {
+    } else if (/^株式現物買/.test(transaction)) {
       side = 'buy';
-    } else if (/^(株式現物)売/.test(transaction) || /解約$/.test(transaction)) {
+      assetType = 'stock';
+    } else if (/^株式現物売/.test(transaction)) {
       side = 'sell';
+      assetType = 'stock';
+    } else if (/^投信.*買付$/.test(transaction)) {
+      side = 'buy';
+      assetType = 'fund';
+    } else if (/^投信.*解約$/.test(transaction)) {
+      side = 'sell';
+      assetType = 'fund';
     }
     if (side === null) {
       warnings.push({ line, reason: `unsupported transaction: ${transaction}` });
       continue;
     }
     const code = (row[2] ?? '').trim() || null;
-    const assetType = transaction.startsWith('投信')
-      ? 'fund'
-      : transaction.startsWith('株式')
-        ? 'stock'
-        : code === null
-          ? 'fund'
-          : 'stock';
     trades.push(validateTradeValues(makeTrade({
       date: parseDate(row[0], `line ${line} date`),
       settlementDate: parseDate(row[12], `line ${line} settlementDate`),
@@ -318,6 +334,12 @@ function parseRakutenFund(rows) {
     }
     if (side === null) {
       warnings.push({ line, reason: `unsupported transaction: ${transaction}` });
+      continue;
+    }
+    const currency = (row[13] ?? '').trim();
+    if (currency !== '' && currency !== '-' && currency !== '円') {
+      // 外貨建ては単価の通貨が円でないため、円として取り込まず警告に回す。
+      warnings.push({ line, reason: `unsupported currency: ${currency}` });
       continue;
     }
     const { amount, pointsUsed } = parseAmountWithPoints(
