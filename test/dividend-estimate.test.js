@@ -1118,3 +1118,124 @@ test('基準日に売却だけが有効で保有を超える入力はエラー�
     /sell quantity exceeds holding/,
   );
 });
+
+test('無関係な銘柄のイベントを足しても平均取得価格が変わらない', () => {
+  const input = {
+    snapshot: {
+      asOfDate: '2024-01-01',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 100,
+        averagePrice: 100,
+      }],
+    },
+    trades: [
+      {
+        date: '2024-01-02',
+        settlementDate: '2024-01-06',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 150,
+      },
+      {
+        date: '2024-01-03',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 200,
+      },
+    ],
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2024-01-06',
+      amountPerUnit: 10,
+      source: 'dummy-public',
+    }],
+  };
+  const withoutUnrelated = estimateDividendPayments(input);
+  const withUnrelated = estimateDividendPayments({
+    ...input,
+    events: [
+      {
+        assetType: 'fund',
+        code: null,
+        name: 'ダミー投信Ｂ',
+        settlementDate: '2024-01-04',
+        amountPerUnit: 0,
+        navAfterDistribution: 10000,
+        source: 'dummy-public',
+      },
+      ...input.events,
+    ],
+  });
+  assert.equal(withoutUnrelated.payments[0].averageAcquisitionPrice, 200);
+  assert.equal(withUnrelated.payments[0].averageAcquisitionPrice, 200);
+  assert.equal(withUnrelated.payments[0].eligibleQuantity, 100);
+  assert.equal(withUnrelated.payments[0].amount, 1000);
+});
+
+test('無関係な銘柄のイベントを足しても推定全体が例外で止まらない', () => {
+  const input = {
+    snapshot: { asOfDate: '2024-01-01', positions: [] },
+    trades: [
+      {
+        date: '2024-01-02',
+        settlementDate: '2024-01-06',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 100,
+      },
+      {
+        date: '2024-01-03',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'sell',
+        quantity: 100,
+        unitPrice: 110,
+      },
+    ],
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2024-01-06',
+      amountPerUnit: 10,
+      source: 'dummy-public',
+    }],
+  };
+  const withoutUnrelated = estimateDividendPayments(input);
+  const withUnrelated = estimateDividendPayments({
+    ...input,
+    events: [
+      {
+        assetType: 'fund',
+        code: null,
+        name: 'ダミー投信Ｂ',
+        settlementDate: '2024-01-04',
+        amountPerUnit: 0,
+        navAfterDistribution: 10000,
+        source: 'dummy-public',
+      },
+      ...input.events,
+    ],
+  });
+  assert.equal(withoutUnrelated.payments.length, 0);
+  assert.equal(withUnrelated.payments.length, 0);
+  assert.deepEqual(
+    withUnrelated.skipped.map((entry) => entry.reason),
+    ['no holding', 'no holding'],
+  );
+});

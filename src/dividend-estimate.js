@@ -451,7 +451,12 @@ function normalizeEvent(event, index) {
  * 有効になった時点で約定日順に再適用する。この調整には当該取引が
  * trades に含まれている必要があり、含まれていない未受渡取引や相殺
  * 取引は調整できない。未受渡の買付がスナップショットの数量に含まれて
- * いない入力は契約違反としてエラーにする。投資信託は
+ * いない入力は契約違反としてエラーにする。各イベントの対象数量と
+ * 平均取得価格は、逆反映後の初期状態から、そのイベントまでに有効な
+ * 同じ銘柄の取引全体を約定日順に再生して求めるため、無関係な銘柄の
+ * イベントを足しても結果は変わらない。ただし受渡日あり／なしの混在で
+ * 売却だけが先に有効になり、その基準日の対象株数が負になる入力は
+ * 保有超過としてエラーにする。投資信託は
  * 個別元本（平均取得価額）と分配落ち後基準価額を比較し、個別元本を
  * 下回る部分を特別分配金として分け、個別元本をその分だけ引き下げる。
  * 個別元本または分配落ち後基準価額が不明な場合は、内訳を分けず全額を
@@ -547,39 +552,72 @@ export function estimateDividendPayments(input) {
       reverseSnapshotTrade(stateForTrade(states, trade), trade);
     });
 
-  // イベントごとに、その時点で配当対象として効いている取引を
-  // 取り出して約定日順（同じ日は買付先行）に再生する。
-  // 受渡日が同じでも約定日が違う売買は約定日順に処理されるため、
-  // 全売却後の買い戻しで平均取得価格が誤って平均化されない。
-  const pendingTrades = [...normalizedTrades];
+  // イベントごとに、逆反映後の初期状態から、そのイベントまでに
+  // 有効な同じ銘柄の取引全体を約定日順（同じ日は買付先行）に
+  // 再生し直す。有効になった取引をイベントごとに状態へ積み上げる
+  // 方式では、間に無関係な銘柄のイベントが入ると適用順が有効に
+  // なった順に変わり、平均取得価格が変わったり保有超過で例外に
+  // なったりするためである。投信の過去の分配イベントは、個別元本の
+  // 引き下げを再現するため、取引と時系列に混ぜて再生する
+  // （決算日当日の取引は分配対象に含めないため、同じ日では
+  // 分配イベントを先に処理する）。
+  function stateAtEvent(event, eventIndex) {
+    const base = states.get(event.instrumentKey);
+    const state = base
+      ? cloneState(base)
+      : {
+          assetType: event.assetType,
+          code: event.code,
+          name: event.name,
+          instrumentKey: event.instrumentKey,
+          quantity: 0,
+          averagePrice: null,
+        };
+    const items = [
+      ...normalizedTrades
+        .filter(({ trade }) =>
+          trade.instrumentKey === event.instrumentKey &&
+          isEffective(trade, event.recordDate))
+        .map(({ trade, index }) => ({
+          date: trade.date, priority: 1, index, trade,
+        })),
+      ...normalizedEvents
+        .slice(0, eventIndex)
+        .map((prior, index) => ({ prior, index }))
+        .filter(({ prior }) =>
+          prior.instrumentKey === event.instrumentKey &&
+          prior.assetType === 'fund' &&
+          prior.recordDate > asOfDate)
+        .map(({ prior, index }) => ({
+          date: prior.recordDate, priority: 0, index, event: prior,
+        })),
+    ].sort((a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.priority - b.priority ||
+      (a.trade && b.trade && a.trade.side !== b.trade.side
+        ? a.trade.side === 'buy'
+          ? -1
+          : 1
+        : a.index - b.index));
+    for (const item of items) {
+      if (item.event) {
+        applyDistribution(state, item.event);
+      } else {
+        applyTrade(state, item.trade);
+      }
+    }
+    return state;
+  }
 
   const payments = [];
   const skipped = [];
-  for (const event of normalizedEvents) {
+  for (const [eventIndex, event] of normalizedEvents.entries()) {
     if (event.recordDate <= asOfDate) {
       skipped.push({ event, reason: 'before snapshot' });
       continue;
     }
-    const effective = [];
-    for (let i = pendingTrades.length - 1; i >= 0; i -= 1) {
-      if (isEffective(pendingTrades[i].trade, event.recordDate)) {
-        effective.push(pendingTrades[i]);
-        pendingTrades.splice(i, 1);
-      }
-    }
-    effective
-      .sort((a, b) =>
-        a.trade.date.localeCompare(b.trade.date) ||
-        (a.trade.side === b.trade.side
-          ? a.index - b.index
-          : a.trade.side === 'buy'
-            ? -1
-            : 1))
-      .forEach(({ trade }) => {
-        applyTrade(stateForTrade(states, trade), trade);
-      });
-    const state = states.get(event.instrumentKey);
-    if (!state || state.quantity === 0) {
+    const state = stateAtEvent(event, eventIndex);
+    if (state.quantity === 0) {
       skipped.push({ event, reason: 'no holding' });
       continue;
     }

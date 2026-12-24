@@ -11,7 +11,9 @@
  *
  * 口座区分（特定口座、NISA口座など）は当面扱わないため、列があっても
  * 読み捨てる。同じ銘柄は口座をまたいで合算する前提である。口座番号や
- * 氏名などの識別子列があっても出力に含めない。
+ * 氏名などの識別子列があっても出力に含めない。外貨建ての投資信託は
+ * 対象外とし、決済通貨が円でも為替レートか現地通貨の受付金額に
+ * 値がある行は、現地通貨の単価を円として取り込まず警告に回す。
  */
 
 const SBI_HEADER = [
@@ -337,9 +339,20 @@ function parseRakutenFund(rows) {
       continue;
     }
     const currency = (row[13] ?? '').trim();
-    if (currency !== '' && currency !== '-' && currency !== '円') {
-      // 外貨建ては単価の通貨が円でないため、円として取り込まず警告に回す。
-      warnings.push({ line, reason: `unsupported currency: ${currency}` });
+    const exchangeRate = parseNumber(row[10], `line ${line} exchangeRate`);
+    const localAmount = parseNumber(row[11], `line ${line} localAmount`);
+    if (
+      (currency !== '' && currency !== '-' && currency !== '円') ||
+      exchangeRate !== null ||
+      localAmount !== null
+    ) {
+      // 外貨建ては対象外とする。決済通貨が円でも、為替レートか
+      // 現地通貨の受付金額に値があれば単価は現地通貨建てとみなし、
+      // 円として取り込まず警告に回す。
+      warnings.push({
+        line,
+        reason: `unsupported currency: ${currency || 'foreign-currency fund'}`,
+      });
       continue;
     }
     const { amount, pointsUsed } = parseAmountWithPoints(
