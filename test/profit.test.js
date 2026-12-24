@@ -342,3 +342,556 @@ test('computeAnnual の結果をそのまま aggregateRows に渡しても合計
   assert.equal(partial.yieldPartial, true);
   assert.equal(partial.yieldIncludedCount, 1);
 });
+
+import {
+  computeCumulativeDividends,
+  computeHoldingValues,
+  resolveAnnualDividends,
+  summarizeDividendPayments,
+} from '../src/profit.js';
+
+test('配当明細: 買い増しで対象株数が変わると利回り分母が按分される', () => {
+  // 中間配当100株・期末配当200株、1株あたり25円、平均取得単価2,000円
+  const payments = [
+    {
+      paymentDate: '2026-06-10',
+      eligibleQuantity: 100,
+      amountPerUnit: 25,
+    },
+    {
+      paymentDate: '2026-12-10',
+      eligibleQuantity: 200,
+      amountPerUnit: 25,
+    },
+  ];
+  const summary = summarizeDividendPayments(payments, {
+    year: 2026,
+    averageAcquisitionPrice: 2_000,
+    acquisitionCost: 400_000,
+  });
+  assert.equal(summary.ordinaryDividends, 7_500);
+  assert.equal(summary.paymentCount, 2);
+  // 分母は対象取得額の平均: (100×2,000 + 200×2,000) ÷ 2 = 300,000
+  assert.equal(summary.yieldDenominator, 300_000);
+  assert.equal(summary.yieldApproximate, false);
+
+  const annual = computeAnnual({
+    beginValue: 200_000,
+    endValue: 420_000,
+    purchases: 200_000,
+    dividendPayments: payments,
+    year: 2026,
+    averageAcquisitionPrice: 2_000,
+    acquisitionCost: 400_000,
+  });
+  assert.equal(annual.dividends, 7_500);
+  assert.equal(annual.total, 27_500);
+  // 利回り = 7,500 ÷ 300,000 = 2.5%（現在の取得総額400,000で割る概算より高い）
+  assert.equal(annual.yieldOnCost, 0.025);
+  assert.equal(annual.yieldApproximate, false);
+  // aggregateRows へそのまま渡せるよう分母が acquisitionCost に入る
+  assert.equal(annual.acquisitionCost, 300_000);
+});
+
+test('配当明細: 対象株数が不明なら取得総額へフォールバックし概算になる', () => {
+  const summary = summarizeDividendPayments(
+    [{ paymentDate: '2026-12-10', amount: 5_000 }],
+    { year: 2026, averageAcquisitionPrice: 2_000, acquisitionCost: 400_000 },
+  );
+  assert.equal(summary.ordinaryDividends, 5_000);
+  assert.equal(summary.yieldDenominator, 400_000);
+  assert.equal(summary.yieldApproximate, true);
+
+  // フォールバック先も不明なら分母は null（利回り N/A）
+  const unknown = summarizeDividendPayments(
+    [{ paymentDate: '2026-12-10', amount: 5_000 }],
+    { year: 2026 },
+  );
+  assert.equal(unknown.yieldDenominator, null);
+  assert.equal(unknown.yieldApproximate, true);
+});
+
+test('配当明細: 特別分配金は配当列に入らず、再投資は恒等式で除外される', () => {
+  const payments = [
+    {
+      paymentDate: '2026-03-15',
+      kind: 'ordinary',
+      eligibleQuantity: 1_000_000,
+      amountPerUnit: 100,
+      reinvestedAmount: 10_000,
+    },
+    {
+      paymentDate: '2026-03-15',
+      kind: 'special',
+      eligibleQuantity: 1_000_000,
+      amountPerUnit: 40,
+      reinvestedAmount: 4_000,
+    },
+  ];
+  const summary = summarizeDividendPayments(payments, {
+    year: 2026,
+    unitBasis: 10_000,
+  });
+  assert.equal(summary.ordinaryDividends, 10_000);
+  assert.equal(summary.specialDividends, 4_000);
+  assert.equal(summary.reinvestedDividends, 14_000);
+  assert.equal(summary.cashDividends, 0);
+
+  const annual = computeAnnual({
+    beginValue: 110_000,
+    endValue: 120_000,
+    dividendPayments: payments,
+    year: 2026,
+    unitBasis: 10_000,
+  });
+  assert.equal(annual.dividends, 10_000);
+  assert.equal(annual.total, 10_000);
+  assert.equal(annual.priceGain, 0);
+});
+
+test('配当明細: 支払年で絞り込み、明細と合計額の同時指定はエラー', () => {
+  const payments = [
+    { paymentDate: '2025-12-10', amount: 3_000 },
+    { paymentDate: '2026-12-10', amount: 5_000 },
+  ];
+  const summary = summarizeDividendPayments(payments, { year: 2026 });
+  assert.equal(summary.ordinaryDividends, 5_000);
+  assert.equal(summary.paymentCount, 1);
+
+  assert.throws(
+    () =>
+      computeAnnual({
+        beginValue: 0,
+        endValue: 0,
+        ordinaryDividends: 5_000,
+        dividendPayments: payments,
+        year: 2026,
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      summarizeDividendPayments([
+        { paymentDate: '2026-02-30', amount: 1_000 },
+      ]),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      summarizeDividendPayments([
+        { paymentDate: '2026-12-10', amount: 1_000, reinvestedAmount: 2_000 },
+      ]),
+    RangeError,
+  );
+});
+
+test('二重計上防止: 明細がある年は明細を優先し、ない年は年次入力を使う', () => {
+  const payments = [{ paymentDate: '2026-12-10', amount: 3_000 }];
+  const withPayments = resolveAnnualDividends({
+    dividendPayments: payments,
+    year: 2026,
+    fallbackOrdinaryDividends: 9_999,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(withPayments.source, 'payments');
+  assert.equal(withPayments.ordinaryDividends, 3_000);
+
+  const fallback = resolveAnnualDividends({
+    dividendPayments: payments,
+    year: 2025,
+    fallbackOrdinaryDividends: 9_999,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(fallback.source, 'fallback');
+  assert.equal(fallback.ordinaryDividends, 9_999);
+  assert.equal(fallback.yieldApproximate, true);
+});
+
+test('累計配当: 明細合計＋明細開始前の初期値、特別分配金は含めない', () => {
+  const payments = [
+    { paymentDate: '2025-12-10', amount: 3_000 },
+    { paymentDate: '2026-06-10', amount: 2_000 },
+    { paymentDate: '2026-06-10', kind: 'special', amount: 1_000 },
+  ];
+  assert.equal(
+    computeCumulativeDividends(payments, {
+      initialOrdinaryDividends: 5_000,
+    }),
+    10_000,
+  );
+  assert.equal(computeCumulativeDividends(payments), 5_000);
+});
+
+test('保有数量×価格: 株式と投信（1万口あたり）の取得総額・現在評価額', () => {
+  const stock = computeHoldingValues({
+    quantity: 100,
+    averageAcquisitionPrice: 2_500,
+    currentPrice: 3_000,
+  });
+  assert.equal(stock.acquisitionCost, 250_000);
+  assert.equal(stock.currentValue, 300_000);
+
+  const fund = computeHoldingValues({
+    quantity: 50_000,
+    averageAcquisitionPrice: 12_345,
+    currentPrice: 15_000,
+    unitBasis: 10_000,
+  });
+  assert.equal(fund.acquisitionCost, 61_725);
+  assert.equal(fund.currentValue, 75_000);
+
+  // 不明な価格は null（0円と区別する）
+  const unknown = computeHoldingValues({ quantity: 100 });
+  assert.equal(unknown.acquisitionCost, null);
+  assert.equal(unknown.currentValue, null);
+});
+
+test('配当明細: 普通分配金0円でも分母が分かれば利回り0%で N/A にならない', () => {
+  // 明細なし
+  const none = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [],
+    year: 2026,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(none.yieldOnCost, 0);
+  assert.equal(none.acquisitionCost, 100_000);
+  assert.equal(none.yieldApproximate, false);
+
+  // 特別分配金のみ
+  const specialOnly = computeAnnual({
+    beginValue: 104_000,
+    endValue: 100_000,
+    dividendPayments: [
+      { paymentDate: '2026-03-15', kind: 'special', amount: 4_000 },
+    ],
+    year: 2026,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(specialOnly.dividends, 0);
+  assert.equal(specialOnly.yieldOnCost, 0);
+  assert.equal(specialOnly.acquisitionCost, 100_000);
+
+  // 合計利回りの分母からも外れない
+  const total = aggregateRows(
+    [{ held: true, ...specialOnly }],
+    { period: 'annual' },
+  );
+  assert.equal(total.yieldOnCost, 0);
+  assert.equal(total.yieldIncludedCount, 1);
+  // 合計分母は取得総額フォールバックのため概算として伝播する
+  assert.equal(total.yieldApproximate, true);
+});
+
+test('配当明細: 対象数量0で受取額が正の明細はエラー', () => {
+  assert.throws(
+    () =>
+      summarizeDividendPayments([
+        { paymentDate: '2026-06-10', eligibleQuantity: 0, amount: 2_500 },
+      ]),
+    RangeError,
+  );
+});
+
+test('aggregateRows: 概算分母は合計利回りへ伝播し、累計では生成しない', () => {
+  const annual = aggregateRows(
+    [
+      {
+        held: true,
+        dividends: 5_000,
+        priceGain: 0,
+        total: 5_000,
+        acquisitionCost: 400_000,
+        yieldApproximate: true,
+      },
+    ],
+    { period: 'annual' },
+  );
+  assert.equal(annual.yieldApproximate, true);
+
+  const cumulative = aggregateRows(
+    [
+      {
+        held: true,
+        dividends: 5_000,
+        priceGain: 0,
+        total: 5_000,
+        acquisitionCost: 400_000,
+        yieldApproximate: true,
+      },
+    ],
+    { period: 'cumulative' },
+  );
+  assert.equal('yieldApproximate' in cumulative, false);
+});
+
+test('配当明細: 対象数量0・受取額0円の明細もエラー（分母平均を歪めない）', () => {
+  assert.throws(
+    () =>
+      summarizeDividendPayments(
+        [
+          { paymentDate: '2026-06-10', eligibleQuantity: 0, amount: 0 },
+          {
+            paymentDate: '2026-12-10',
+            eligibleQuantity: 100,
+            amountPerUnit: 25,
+          },
+        ],
+        { year: 2026, averageAcquisitionPrice: 2_000 },
+      ),
+    RangeError,
+  );
+});
+
+test('配当明細: 特別分配金の支払いは利回り分母に入れない', () => {
+  const summary = summarizeDividendPayments(
+    [
+      { paymentDate: '2026-06-10', eligibleQuantity: 100, amountPerUnit: 25 },
+      {
+        paymentDate: '2026-09-10',
+        kind: 'special',
+        eligibleQuantity: 200,
+        amountPerUnit: 20,
+      },
+    ],
+    { year: 2026, averageAcquisitionPrice: 2_000 },
+  );
+  assert.equal(summary.ordinaryDividends, 2_500);
+  assert.equal(summary.specialDividends, 4_000);
+  // 分母は普通分配金の支払いだけ: 100株×2,000円 = 200,000円（利回り1.25%）
+  assert.equal(summary.yieldDenominator, 200_000);
+});
+
+test('合計利回り: 普通0円・分母フォールバック行も概算として伝播する', () => {
+  const known = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [
+      { paymentDate: '2026-12-10', eligibleQuantity: 50, amountPerUnit: 100 },
+    ],
+    year: 2026,
+    averageAcquisitionPrice: 2_000,
+  });
+  assert.equal(known.acquisitionCost, 100_000);
+  assert.equal(known.yieldDenominatorFallback, false);
+
+  const zeroFallback = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [],
+    year: 2026,
+    acquisitionCost: 100_000,
+  });
+  // 個別利回りは0%で概算マーカー不要だが、分母はフォールバック
+  assert.equal(zeroFallback.yieldOnCost, 0);
+  assert.equal(zeroFallback.yieldApproximate, false);
+  assert.equal(zeroFallback.yieldDenominatorFallback, true);
+
+  const total = aggregateRows(
+    [
+      { held: true, ...known },
+      { held: true, ...zeroFallback },
+    ],
+    { period: 'annual' },
+  );
+  // 合計利回り = 5,000 ÷ 200,000 = 2.5% で、分母根拠は概算
+  assert.equal(total.yieldOnCost, 0.025);
+  assert.equal(total.yieldApproximate, true);
+});
+
+test('結合: 明細ありの解決結果を computeAnnual へ渡すと按分分母とフラグが保たれる', () => {
+  // 中間配当100株・期末配当200株、1株あたり25円、平均取得単価2,000円。
+  // 配当7,500円、按分後の分母300,000円、取得総額400,000円。
+  const payments = [
+    { paymentDate: '2026-06-10', eligibleQuantity: 100, amountPerUnit: 25 },
+    { paymentDate: '2026-12-10', eligibleQuantity: 200, amountPerUnit: 25 },
+  ];
+  const resolved = resolveAnnualDividends({
+    dividendPayments: payments,
+    year: 2026,
+    averageAcquisitionPrice: 2_000,
+    acquisitionCost: 400_000,
+  });
+  assert.equal(resolved.source, 'payments');
+  assert.equal(resolved.yieldDenominator, 300_000);
+
+  // 年次入力に取得総額があっても、按分後の分母が優先される
+  // （400,000円で割った1.875%にはならない）
+  const annual = computeAnnual({
+    beginValue: 200_000,
+    endValue: 420_000,
+    purchases: 200_000,
+    acquisitionCost: 400_000,
+    ...resolved,
+  });
+  assert.equal(annual.dividends, 7_500);
+  assert.equal(annual.yieldOnCost, 0.025);
+  assert.equal(annual.yieldDenominator, 300_000);
+  assert.equal(annual.acquisitionCost, 300_000);
+  assert.equal(annual.yieldApproximate, false);
+  assert.equal(annual.yieldDenominatorFallback, false);
+
+  // 取得総額を渡さなくても分母が保たれ、null にならない
+  const withoutCost = computeAnnual({
+    beginValue: 200_000,
+    endValue: 420_000,
+    purchases: 200_000,
+    ...resolved,
+  });
+  assert.equal(withoutCost.yieldOnCost, 0.025);
+  assert.equal(withoutCost.acquisitionCost, 300_000);
+
+  // aggregateRows まで分母と非概算が伝播する
+  const total = aggregateRows([{ held: true, ...annual }], {
+    period: 'annual',
+  });
+  assert.equal(total.yieldOnCost, 0.025);
+  assert.equal(total.yieldPartial, false);
+  assert.equal(total.yieldIncludedCount, 1);
+  assert.equal(total.yieldApproximate, false);
+});
+
+test('結合: 明細なし・年次入力フォールバックの概算フラグが合計行まで伝播する', () => {
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [],
+    year: 2025,
+    fallbackOrdinaryDividends: 5_000,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(resolved.source, 'fallback');
+
+  const annual = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    acquisitionCost: 100_000,
+    ...resolved,
+  });
+  assert.equal(annual.yieldOnCost, 0.05);
+  assert.equal(annual.yieldDenominator, 100_000);
+  assert.equal(annual.yieldApproximate, true);
+  assert.equal(annual.yieldDenominatorFallback, true);
+
+  const total = aggregateRows([{ held: true, ...annual }], {
+    period: 'annual',
+  });
+  assert.equal(total.yieldOnCost, 0.05);
+  assert.equal(total.yieldApproximate, true);
+
+  // 解決結果を経由せず年次入力を直接渡しても同じ扱いになる
+  const direct = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    ordinaryDividends: 5_000,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(direct.yieldOnCost, 0.05);
+  assert.equal(direct.yieldApproximate, true);
+  assert.equal(direct.yieldDenominatorFallback, true);
+  const directTotal = aggregateRows([{ held: true, ...direct }], {
+    period: 'annual',
+  });
+  assert.equal(directTotal.yieldOnCost, 0.05);
+  assert.equal(directTotal.yieldApproximate, true);
+});
+
+test('解決済み分母が null でも取得総額があればフォールバックして概算になる', () => {
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [{ paymentDate: '2026-12-10', amount: 5_000 }],
+    year: 2026,
+    // 解決時点では取得総額不明のため分母は null
+  });
+  assert.equal(resolved.yieldDenominator, null);
+
+  const annual = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    acquisitionCost: 100_000,
+    ...resolved,
+  });
+  assert.equal(annual.yieldOnCost, 0.05);
+  assert.equal(annual.yieldDenominator, 100_000);
+  assert.equal(annual.yieldApproximate, true);
+  assert.equal(annual.yieldDenominatorFallback, true);
+});
+
+test('解決済み分母・フラグと明細の同時指定や不正な値はエラー', () => {
+  assert.throws(
+    () =>
+      computeAnnual({
+        beginValue: 0,
+        endValue: 0,
+        dividendPayments: [],
+        yieldDenominator: 100_000,
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      computeAnnual({
+        beginValue: 0,
+        endValue: 0,
+        ordinaryDividends: 5_000,
+        yieldDenominator: -1,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      computeAnnual({
+        beginValue: 0,
+        endValue: 0,
+        ordinaryDividends: 5_000,
+        acquisitionCost: 100_000,
+        yieldApproximate: 'yes',
+      }),
+    TypeError,
+  );
+});
+
+test('普通分配金0円でも分母が不明・0以下なら利回りは null（N/A）', () => {
+  // 年次入力で取得総額不明
+  const direct = computeAnnual({ beginValue: 100_000, endValue: 100_000 });
+  assert.equal(direct.dividends, 0);
+  assert.equal(direct.yieldOnCost, null);
+
+  // 取得総額0円
+  const zeroCost = computeAnnual({
+    beginValue: 0,
+    endValue: 0,
+    acquisitionCost: 0,
+  });
+  assert.equal(zeroCost.yieldOnCost, null);
+
+  // 明細なし・取得総額不明
+  const noPayments = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [],
+    year: 2026,
+  });
+  assert.equal(noPayments.yieldOnCost, null);
+
+  // 年次入力フォールバック（配当0円・取得総額不明）の解決結果経由
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [],
+    year: 2025,
+    fallbackOrdinaryDividends: 0,
+  });
+  const fallback = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    ...resolved,
+  });
+  assert.equal(fallback.yieldOnCost, null);
+
+  // 分母が分かる場合だけ0%になる
+  const known = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    acquisitionCost: 100_000,
+  });
+  assert.equal(known.yieldOnCost, 0);
+  assert.equal(known.yieldApproximate, false);
+  assert.equal(known.yieldDenominatorFallback, true);
+});
