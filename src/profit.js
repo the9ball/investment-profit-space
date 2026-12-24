@@ -61,8 +61,9 @@ function requireObject(value, name) {
  *           + (ordinaryDividends + specialDividends - reinvestedDividends)
  *
  * 再投資された分配金は期末評価額に含まれているため、分配として加算せず、
- * 買付としても差し引かない（内部フロー除外）。これにより現金受取した場合と
- * 利益が一致する。purchases には再投資による買付を含めないこと。
+ * 買付としても差し引かない（内部フロー除外）。再投資後に価格変動がなければ
+ * 現金受取した場合と利益が一致するが、価格が動けば再投資で増えた口数の
+ * 損益分だけ差が出る。purchases には再投資による買付を含めないこと。
  *
  * 特別分配金は元本の払い戻しであり利益ではないため、配当列には含めない。
  * 上昇価値（priceGain）は total から配当列を引いた残差で、価格変動のほか
@@ -168,13 +169,22 @@ export function computeCumulative(input) {
 /**
  * 銘柄行を合計行に集計する。
  *
+ * 期間（period）の明示が必須で、取得利回りは年次集計でのみ生成する。
+ * 累計集計の戻り値には yieldOnCost / yieldPartial / yieldIncludedCount を
+ * 含めない（null で埋めるのではなく、フィールド自体を持たない）。
+ *
  * - held が false の行（保有していない期間）は除外し、0円として扱わない。
  * - dividends / priceGain / total のいずれかが null の行は N/A として
- *   合計から外し、partial を true にする。
- * - 合計の取得利回りは、取得総額が分かる行だけを対象に
+ *   合計から外し、partial を true にする。表示側は部分集計であることと
+ *   対象数（includedCount / excludedCount）を示すこと。
+ * - 合計に含められる行が1件もない場合（全件評価不明、または保有行なし）は
+ *   dividends / priceGain / total を null とする。0円とは区別し、
+ *   表示側では N/A とすること。
+ * - 年次集計の合計取得利回りは、取得総額が分かる行だけを対象に
  *   「対象行の年間配当合計 ÷ 対象行の取得総額合計」で計算する。
- *   一部の行しか対象にできない場合は yieldPartial を true にする。
- *   対象行がない場合は yieldOnCost を null とする。
+ *   合計に含めた行の一部しか対象にできない場合は yieldPartial を true にし、
+ *   表示側は利回りが部分集計であることを示すこと。
+ *   対象行がない場合は yieldOnCost を null とする（表示は N/A）。
  *
  * @param {Array<object>} rows 銘柄行の配列
  * @param {boolean} rows[].held その期間に保有していたか
@@ -183,22 +193,35 @@ export function computeCumulative(input) {
  * @param {number|null} rows[].total 合計（不明なら null）
  * @param {number|null} [rows[].acquisitionCost=null] 取得総額（不明なら null）
  * @param {number|null} [rows[].annualDividends] その年の配当・分配金。
- *   省略時は dividends を使う。取得利回りの分子に使う。
+ *   省略時は dividends を使う。年次集計の取得利回りの分子に使う。
+ *   累計集計では使わない。
+ * @param {object} options
+ * @param {'annual'|'cumulative'} options.period 集計期間。
+ *   'annual' は年ごと、'cumulative' は全期間累計。
  * @returns {{
- *   dividends: number, priceGain: number, total: number,
- *   yieldOnCost: number|null, partial: boolean, yieldPartial: boolean,
- *   includedCount: number, excludedCount: number, yieldIncludedCount: number,
+ *   dividends: number|null, priceGain: number|null, total: number|null,
+ *   partial: boolean, includedCount: number, excludedCount: number,
+ *   yieldOnCost?: number|null, yieldPartial?: boolean,
+ *   yieldIncludedCount?: number,
  * }}
  *   includedCount は合計に含めた行数、excludedCount は N/A として外した行数
  *   （held が false の行はどちらにも数えない）。
- * @throws {TypeError} rows が配列でない、held が真偽値でない、
+ *   yieldOnCost / yieldPartial / yieldIncludedCount は年次集計でのみ存在する。
+ * @throws {TypeError} rows が配列でない、period が 'annual' / 'cumulative'
+ *   のいずれでもない、held が真偽値でない、
  *   または数値フィールドが有限数でも null でもない場合
  * @throws {RangeError} acquisitionCost または annualDividends が負数の場合
  */
-export function aggregateRows(rows) {
+export function aggregateRows(rows, options) {
   if (!Array.isArray(rows)) {
     throw new TypeError('rows must be an array');
   }
+  requireObject(options, 'options');
+  const { period } = options;
+  if (period !== 'annual' && period !== 'cumulative') {
+    throw new TypeError("options.period must be 'annual' or 'cumulative'");
+  }
+  const annual = period === 'annual';
 
   let dividends = 0;
   let priceGain = 0;
@@ -238,7 +261,7 @@ export function aggregateRows(rows) {
     if (acquisitionCost !== null) {
       requireNonNegative(acquisitionCost, `rows[${index}].acquisitionCost`);
     }
-    if (annualDividends !== null) {
+    if (annual && annualDividends !== null) {
       requireNonNegative(annualDividends, `rows[${index}].annualDividends`);
     }
 
@@ -253,6 +276,7 @@ export function aggregateRows(rows) {
     includedCount += 1;
 
     if (
+      annual &&
       acquisitionCost !== null &&
       acquisitionCost > 0 &&
       annualDividends !== null
@@ -263,15 +287,20 @@ export function aggregateRows(rows) {
     }
   }
 
-  return {
-    dividends,
-    priceGain,
-    total,
-    yieldOnCost: yieldIncludedCount > 0 ? yieldDividends / yieldCost : null,
+  const hasIncluded = includedCount > 0;
+  const result = {
+    dividends: hasIncluded ? dividends : null,
+    priceGain: hasIncluded ? priceGain : null,
+    total: hasIncluded ? total : null,
     partial: excludedCount > 0,
-    yieldPartial: yieldIncludedCount < includedCount,
     includedCount,
     excludedCount,
-    yieldIncludedCount,
   };
+  if (annual) {
+    result.yieldOnCost =
+      yieldIncludedCount > 0 ? yieldDividends / yieldCost : null;
+    result.yieldPartial = yieldIncludedCount < includedCount;
+    result.yieldIncludedCount = yieldIncludedCount;
+  }
+  return result;
 }
