@@ -580,7 +580,8 @@ test('配当明細: 普通分配金0円の年は利回り0%で N/A にならな�
   );
   assert.equal(total.yieldOnCost, 0);
   assert.equal(total.yieldIncludedCount, 1);
-  assert.equal(total.yieldApproximate, false);
+  // 合計分母は取得総額フォールバックのため概算として伝播する
+  assert.equal(total.yieldApproximate, true);
 });
 
 test('配当明細: 対象数量0で受取額が正の明細はエラー', () => {
@@ -641,4 +642,60 @@ test('配当明細: 対象数量0・受取額0円の明細もエラー（分母�
       ),
     RangeError,
   );
+});
+
+test('配当明細: 特別分配金の支払いは利回り分母に入れない', () => {
+  const summary = summarizeDividendPayments(
+    [
+      { paymentDate: '2026-06-10', eligibleQuantity: 100, amountPerUnit: 25 },
+      {
+        paymentDate: '2026-09-10',
+        kind: 'special',
+        eligibleQuantity: 200,
+        amountPerUnit: 20,
+      },
+    ],
+    { year: 2026, averageAcquisitionPrice: 2_000 },
+  );
+  assert.equal(summary.ordinaryDividends, 2_500);
+  assert.equal(summary.specialDividends, 4_000);
+  // 分母は普通分配金の支払いだけ: 100株×2,000円 = 200,000円（利回り1.25%）
+  assert.equal(summary.yieldDenominator, 200_000);
+});
+
+test('合計利回り: 普通0円・分母フォールバック行も概算として伝播する', () => {
+  const known = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [
+      { paymentDate: '2026-12-10', eligibleQuantity: 50, amountPerUnit: 100 },
+    ],
+    year: 2026,
+    averageAcquisitionPrice: 2_000,
+  });
+  assert.equal(known.acquisitionCost, 100_000);
+  assert.equal(known.yieldDenominatorFallback, false);
+
+  const zeroFallback = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    dividendPayments: [],
+    year: 2026,
+    acquisitionCost: 100_000,
+  });
+  // 個別利回りは0%で概算マーカー不要だが、分母はフォールバック
+  assert.equal(zeroFallback.yieldOnCost, 0);
+  assert.equal(zeroFallback.yieldApproximate, false);
+  assert.equal(zeroFallback.yieldDenominatorFallback, true);
+
+  const total = aggregateRows(
+    [
+      { held: true, ...known },
+      { held: true, ...zeroFallback },
+    ],
+    { period: 'annual' },
+  );
+  // 合計利回り = 5,000 ÷ 200,000 = 2.5% で、分母根拠は概算
+  assert.equal(total.yieldOnCost, 0.025);
+  assert.equal(total.yieldApproximate, true);
 });

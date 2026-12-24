@@ -87,12 +87,16 @@ function requireObject(value, name) {
  *   省略時は渡された明細すべてをその年のものとして扱う。
  * @param {number|null} [input.averageAcquisitionPrice=null] 平均取得単価
  *   （株式は円/株、投資信託は円/1万口）。明細がある場合、取得利回りの
- *   分母を各支払いの対象数量×平均取得価格の平均で按分するために使う。
+ *   分母を普通分配金の各支払いの対象数量×平均取得価格の平均で按分するために使う。
  * @param {number} [input.unitBasis=1] 価格の単位数量。株式は1、投資信託は
  *   10000（1万口あたり表示）とする。
  * @returns {{dividends: number, priceGain: number, total: number,
  *   yieldOnCost: number|null, acquisitionCost: number|null,
- *   yieldDenominator: number|null, yieldApproximate: boolean}}
+ *   yieldDenominator: number|null, yieldApproximate: boolean,
+ *   yieldDenominatorFallback: boolean}}
+ *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
+ *   であること。普通分配金0円の年は個別利回り0%で概算マーカー不要だが、
+ *   合計利回りでは分母の根拠として概算伝播に使う。
  *   dividends は配当・分配金列、priceGain は上昇価値、total は合計、
  *   yieldOnCost は取得利回り（分母が不明・0以下の場合は null）。
  *   acquisitionCost は取得利回りの分母として使った額を返す（不明なら null）。
@@ -144,6 +148,7 @@ export function computeAnnual(input) {
 
   let yieldDenominator = acquisitionCost;
   let yieldApproximate = false;
+  let yieldDenominatorFallback = false;
   if (dividendPayments !== null) {
     for (const name of [
       'ordinaryDividends',
@@ -167,6 +172,7 @@ export function computeAnnual(input) {
     reinvestedDividends = summary.reinvestedDividends;
     yieldDenominator = summary.yieldDenominator;
     yieldApproximate = summary.yieldApproximate;
+    yieldDenominatorFallback = summary.yieldDenominatorFallback;
   }
 
   requireNonNegative(ordinaryDividends, 'ordinaryDividends');
@@ -196,6 +202,7 @@ export function computeAnnual(input) {
     acquisitionCost: yieldDenominator,
     yieldDenominator,
     yieldApproximate,
+    yieldDenominatorFallback,
   };
 }
 
@@ -270,6 +277,9 @@ export function computeCumulative(input) {
  *   累計計算の取得総額として流用しないこと。
  * @param {boolean} [rows[].yieldApproximate=false] 分母が概算かどうか。
  *   年次集計では、対象行に概算が含まれれば合計にも伝播する。
+ * @param {boolean} [rows[].yieldDenominatorFallback=false] 分母が按分ではなく
+ *   取得総額フォールバックかどうか。普通分配金0円の行でも、合計利回りの
+ *   分母根拠として概算伝播に使う。
  * @param {number|null} [rows[].annualDividends] その年の配当・分配金。
  *   省略時は dividends を使う。年次集計の取得利回りの分子に使う。
  *   累計集計では使わない。
@@ -364,7 +374,10 @@ export function aggregateRows(rows, options) {
       yieldDividends += annualDividends;
       yieldCost += acquisitionCost;
       yieldIncludedCount += 1;
-      if (row.yieldApproximate === true) {
+      if (
+        row.yieldApproximate === true ||
+        row.yieldDenominatorFallback === true
+      ) {
         yieldApproximate = true;
       }
     }
@@ -498,7 +511,11 @@ function normalizeDividendPayment(payment, index, unitBasis) {
  * @param {number} [options.unitBasis=1] 価格の単位数量（株式1、投資信託10000）
  * @returns {{ordinaryDividends: number, specialDividends: number,
  *   reinvestedDividends: number, cashDividends: number, paymentCount: number,
- *   yieldDenominator: number|null, yieldApproximate: boolean}}
+ *   yieldDenominator: number|null, yieldApproximate: boolean,
+ *   yieldDenominatorFallback: boolean}}
+ *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
+ *   であること。普通分配金0円の年は個別利回り0%で概算マーカー不要だが、
+ *   合計利回りでは分母の根拠として概算伝播に使う。
  * @throws {TypeError} 明細やオプションが不正な場合
  * @throws {RangeError} 負数、または再投資額が受取額を超える場合
  */
@@ -560,6 +577,7 @@ export function summarizeDividendPayments(payments, options = {}) {
 
   let yieldDenominator = null;
   let yieldApproximate = false;
+  let yieldDenominatorFallback = false;
   if (ordinaryCosts.length > 0 && !ordinaryCostUnknown) {
     yieldDenominator =
       ordinaryCosts.reduce((sum, cost) => sum + cost, 0) /
@@ -569,9 +587,11 @@ export function summarizeDividendPayments(payments, options = {}) {
     // 普通分配金が0円の年（明細なし・特別分配金のみ含む）は利回り0%で
     // 確定するため、分母は取得総額とし概算マーカーは付けない。
     yieldDenominator = acquisitionCost;
+    yieldDenominatorFallback = true;
     yieldApproximate = ordinaryDividends > 0;
   } else if (ordinaryDividends > 0) {
     yieldApproximate = true;
+    yieldDenominatorFallback = true;
   }
 
   return {
@@ -583,6 +603,7 @@ export function summarizeDividendPayments(payments, options = {}) {
     paymentCount,
     yieldDenominator,
     yieldApproximate,
+    yieldDenominatorFallback,
   };
 }
 
@@ -654,6 +675,7 @@ export function resolveAnnualDividends(input) {
     paymentCount: 0,
     yieldDenominator: acquisitionCost,
     yieldApproximate: fallbackOrdinaryDividends > 0,
+    yieldDenominatorFallback: true,
     source: 'fallback',
   };
 }
