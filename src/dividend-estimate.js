@@ -190,6 +190,42 @@ function stateForTrade(states, trade) {
 }
 
 /**
+ * 起点スナップショットをまたぐ未受渡の株式取引を、受渡基準の
+ * 保有状態へ戻すために逆向きに反映する。スナップショットは
+ * 約定基準（未受渡の取引を含む）のため、買付は数量から除き
+ * 平均取得価格を買付前の値へ戻し、売却は数量へ戻す。逆反映した
+ * 取引は受渡日が基準日以前になった時点で通常どおり再適用する。
+ */
+function reverseUnsettledTrade(state, trade) {
+  if (trade.side === 'buy') {
+    if (trade.quantity > state.quantity) {
+      throw new RangeError(
+        `snapshot quantity does not include unsettled buy for ` +
+          `${state.instrumentKey} on ${trade.date}; ` +
+          'snapshot must be on a trade-date basis',
+      );
+    }
+    const remaining = state.quantity - trade.quantity;
+    if (remaining === 0) {
+      state.averagePrice = null;
+    } else if (state.averagePrice !== null) {
+      const priorAverage =
+        (state.quantity * state.averagePrice -
+          trade.quantity * trade.unitPrice) / remaining;
+      // 買付前の平均取得価格が負になる場合はスナップショットの
+      // 平均取得価格と取引が整合していないため、不明として扱う。
+      state.averagePrice = priorAverage < 0 ? null : priorAverage;
+    }
+    state.quantity = remaining;
+  } else {
+    // 売却は平均取得価格を変えないため、数量だけを戻す。全売却で
+    // 保有が残っていない場合は平均取得価格が分からないままになる
+    // （数量0のポジションに平均取得価格があればそれを使う）。
+    state.quantity += trade.quantity;
+  }
+}
+
+/**
  * 投信分配金を個別元本へ反映し、普通／特別の内訳を返す。
  * 保有がない、または株式イベントの場合は何もしない。
  */
@@ -223,8 +259,12 @@ function applyDistribution(state, event) {
 /**
  * 開始スナップショットと取引明細から保有状態を復元する。
  *
- * スナップショットは asOfDate 時点（その日の取引反映後）の保有を表し、
- * asOfDate 以前の取引は反映済みとして再適用しない。平均取得価格は
+ * スナップショットは asOfDate 時点の保有を約定基準で表す。すなわち
+ * asOfDate までに約定した取引は、受渡日が asOfDate より後でも
+ * 数量と平均取得価格に反映済みであり、asOfDate 以前の取引は
+ * 再適用しない。保有残高CSVや証券会社の保有表示は通常この形である。
+ * 受渡基準（未受渡の取引を含まない）の保有を渡すと、起点をまたぐ
+ * 未受渡取引の分だけ保有数量がずれる。平均取得価格は
  * 株式が円/株、投資信託が円/1万口で、投信では個別元本として使う。
  * 買付で口数加重平均を更新し、売却では平均を変えない。
  *
@@ -396,7 +436,14 @@ function normalizeEvent(event, index) {
  *
  * 対象数量は、株式は受渡日が基準日以前の取引までを反映した保有株数
  * （受渡日がない取引は約定日が基準日より前のものだけを反映する）、
- * 投資信託は決算日の前日終了時点の保有口数とする。投資信託は
+ * 投資信託は決算日の前日終了時点の保有口数とする。スナップショットは
+ * 約定基準（asOfDate までの約定を未受渡分も含めて反映済み）であり、
+ * 起点をまたぐ未受渡の株式取引（約定日が asOfDate 以前で受渡日が
+ * asOfDate より後）は、受渡日が基準日以前になるまで対象株数から
+ * 調整して除く（買付）／戻す（売却）。この調整には当該取引が
+ * trades に含まれている必要があり、含まれていない未受渡取引は
+ * 調整できない。未受渡の買付がスナップショットの数量に含まれて
+ * いない入力は契約違反としてエラーにする。投資信託は
  * 個別元本（平均取得価額）と分配落ち後基準価額を比較し、個別元本を
  * 下回る部分を特別分配金として分け、個別元本をその分だけ引き下げる。
  * 個別元本または分配落ち後基準価額が不明な場合は、内訳を分けず全額を
@@ -431,12 +478,39 @@ export function estimateDividendPayments(input) {
     throw new TypeError('trades must be an array');
   }
   const states = initialStates(snapshot);
+  // スナップショットは約定基準のため、起点以前の取引は反映済みで
+  // 再適用しない。ただし起点をまたぐ未受渡の株式取引（約定日が
+  // asOfDate 以前で受渡日が asOfDate より後）は、受渡基準の配当
+  // 対象株数とはずれるため、初期状態から逆反映したうえで受渡日が
+  // 基準日以前になった時点で再適用する。受渡日がない株式取引と
+  // 投資信託取引は約定日基準で対象が決まるため調整は要らない。
+  const isUnsettledAtSnapshot = (trade) =>
+    trade.assetType === 'stock' &&
+    trade.date <= asOfDate &&
+    trade.settlementDate !== null &&
+    trade.settlementDate > asOfDate;
   const normalizedTrades = trades
     .map(normalizeTrade)
-    .filter((trade) => trade.date > asOfDate);
+    .map((trade, index) => ({ trade, index }))
+    .filter(({ trade }) =>
+      trade.date > asOfDate || isUnsettledAtSnapshot(trade));
   const normalizedEvents = events
     .map(normalizeEvent)
     .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
+
+  // 逆反映は約定の適用順（約定日順、同じ日は買付先行）の逆順に行う。
+  normalizedTrades
+    .filter(({ trade }) => isUnsettledAtSnapshot(trade))
+    .sort((a, b) =>
+      b.trade.date.localeCompare(a.trade.date) ||
+      (a.trade.side === b.trade.side
+        ? b.index - a.index
+        : a.trade.side === 'sell'
+          ? -1
+          : 1))
+    .forEach(({ trade }) => {
+      reverseUnsettledTrade(stateForTrade(states, trade), trade);
+    });
 
   // イベントごとに、その時点で配当対象として効いている取引を
   // 取り出して約定日順（同じ日は買付先行）に再生する。株式は
@@ -444,10 +518,7 @@ export function estimateDividendPayments(input) {
   // 約定日が基準日・決算日より前の取引が効いているものとする。
   // 受渡日が同じでも約定日が違う売買は約定日順に処理されるため、
   // 全売却後の買い戻しで平均取得価格が誤って平均化されない。
-  const pendingTrades = normalizedTrades.map((trade, index) => ({
-    trade,
-    index,
-  }));
+  const pendingTrades = [...normalizedTrades];
   const isEffective = (trade, recordDate) =>
     trade.assetType === 'stock' && trade.settlementDate !== null
       ? trade.settlementDate <= recordDate

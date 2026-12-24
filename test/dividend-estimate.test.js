@@ -559,3 +559,206 @@ test('受渡日が約定日より前の取引はエラーにする', () => {
     /settlementDate/,
   );
 });
+
+test('起点スナップショットをまたぐ未受渡の買付は基準日まで配当対象にしない', () => {
+  // スナップショットは約定基準（未受渡の買付を含む保有100株）。
+  // 3/30約定・4/1受渡の買付は3/31基準日の配当対象にならず、
+  // 受渡後の基準日では対象になる。
+  const { payments, skipped } = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 100,
+        averagePrice: 1200,
+      }],
+    },
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-09-30',
+        paymentDate: '2021-12-03',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  assert.deepEqual(skipped.map((entry) => entry.reason), ['no holding']);
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].recordDate, '2021-09-30');
+  assert.equal(payments[0].eligibleQuantity, 100);
+  assert.equal(payments[0].amount, 3000);
+});
+
+test('起点をまたぐ未受渡の買付は既存保有の平均取得価格も戻す', () => {
+  // 従前100株（平均1,000円）に3/30約定・4/1受渡で100株（1,200円）を
+  // 買い増し、スナップショットは200株・平均1,100円。3/31基準日の
+  // 対象は従前の100株で、平均取得価格も1,000円に戻る。
+  const { payments } = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 200,
+        averagePrice: 1100,
+      }],
+    },
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'buy',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2021-03-31',
+      paymentDate: '2021-06-25',
+      amountPerUnit: 30,
+      source: 'dummy-public',
+    }],
+  });
+  assert.equal(payments[0].eligibleQuantity, 100);
+  assert.equal(payments[0].amount, 3000);
+  assert.equal(payments[0].averageAcquisitionPrice, 1000);
+});
+
+test('起点スナップショットをまたぐ未受渡の売却は基準日まで配当対象に残す', () => {
+  // 従前100株を3/30約定・4/1受渡で全売却し、スナップショット
+  // （約定基準）には保有がない。3/31基準日では受渡前なので
+  // 100株が対象に残り、受渡後の基準日では対象にならない。
+  // 全売却後のスナップショットからは平均取得価格が分からないため
+  // averageAcquisitionPrice は null になる。
+  const { payments, skipped } = estimateDividendPayments({
+    snapshot: { asOfDate: '2021-03-30', positions: [] },
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'sell',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-09-30',
+        paymentDate: '2021-12-03',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].recordDate, '2021-03-31');
+  assert.equal(payments[0].eligibleQuantity, 100);
+  assert.equal(payments[0].amount, 3000);
+  assert.equal(payments[0].averageAcquisitionPrice, null);
+  assert.deepEqual(skipped.map((entry) => entry.reason), ['no holding']);
+});
+
+test('起点をまたぐ未受渡の一部売却は平均取得価格を保って対象に残す', () => {
+  // 従前200株（平均1,000円）から3/30約定・4/1受渡で100株を売却し、
+  // スナップショットは100株・平均1,000円。3/31基準日の対象は
+  // 売却前の200株で、平均取得価格は1,000円のまま。
+  const { payments } = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2021-03-30',
+      positions: [{
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        quantity: 100,
+        averagePrice: 1000,
+      }],
+    },
+    trades: [{
+      date: '2021-03-30',
+      settlementDate: '2021-04-01',
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      side: 'sell',
+      quantity: 100,
+      unitPrice: 1200,
+    }],
+    events: [{
+      assetType: 'stock',
+      code: '8880',
+      name: 'ダミー商事',
+      recordDate: '2021-03-31',
+      paymentDate: '2021-06-25',
+      amountPerUnit: 30,
+      source: 'dummy-public',
+    }],
+  });
+  assert.equal(payments[0].eligibleQuantity, 200);
+  assert.equal(payments[0].amount, 6000);
+  assert.equal(payments[0].averageAcquisitionPrice, 1000);
+});
+
+test('未受渡の買付を含まないスナップショットはエラーにする', () => {
+  // スナップショットは約定基準の契約のため、起点以前に約定し
+  // 未受渡の買付が保有数量に含まれていない入力は、黙って
+  // 誤推定せずエラーにする。
+  assert.throws(
+    () => estimateDividendPayments({
+      snapshot: { asOfDate: '2021-03-30', positions: [] },
+      trades: [{
+        date: '2021-03-30',
+        settlementDate: '2021-04-01',
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        side: 'buy',
+        quantity: 100,
+        unitPrice: 1200,
+      }],
+      events: [],
+    }),
+    /snapshot/,
+  );
+});
