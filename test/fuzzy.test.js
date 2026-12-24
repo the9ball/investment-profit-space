@@ -71,3 +71,39 @@ test('空クエリは全件を元の順序で返し、0件は空配列', () => {
   assert.equal(fuzzyScore('', '何でも'), 0);
   assert.equal(fuzzyScore('xyz', 'タカハシ食品'), null);
 });
+
+test('記号だけの検索語は全件ヒットせず0件になる', () => {
+  assert.deepEqual(fuzzySearch(holdings, '・', { fields }), []);
+  assert.deepEqual(fuzzySearch(holdings, '-', { fields }), []);
+  assert.deepEqual(fuzzySearch(holdings, ' ・ - ', { fields }), []);
+  assert.equal(fuzzyScore('・', 'ダミー高配当株A'), null);
+  assert.equal(fuzzyScore('-', 'ダミー高配当株A'), null);
+  // 空・空白だけは従来どおり全件一致
+  assert.equal(fuzzySearch(holdings, '   ', { fields }).length, holdings.length);
+  assert.equal(fuzzyScore('   ', '何でも'), 0);
+  // 記号と検索語が混ざる場合は検索語で当たる
+  assert.deepEqual(names(fuzzySearch(holdings, '楽天 ・', { fields })).sort(), [
+    'タカハシ食品',
+    'ダミー高配当株A',
+  ].sort());
+});
+
+test('項目境界をまたいだ一致はしないが、複数語ANDは項目をまたげる', () => {
+  // 銘柄名末尾の A とコード先頭の 1 をつないだ A1 は当たらない
+  assert.deepEqual(fuzzySearch(holdings, 'A1', { fields }), []);
+  assert.deepEqual(fuzzySearch(holdings, 'A1234', { fields }), []);
+  // 項目内の一致は従来どおり当たる
+  assert.deepEqual(names(fuzzySearch(holdings, '株A', { fields })), [
+    'ダミー高配当株A',
+  ]);
+  assert.deepEqual(names(fuzzySearch(holdings, '1234', { fields })), [
+    'ダミー高配当株A',
+  ]);
+  // 複数語は語ごとに別項目（証券会社・口座区分）へ一致できる
+  assert.deepEqual(names(fuzzySearch(holdings, '楽天 nisa', { fields })), [
+    'タカハシ食品',
+  ]);
+  assert.deepEqual(names(fuzzySearch(holdings, '高配当 1234', { fields })), [
+    'ダミー高配当株A',
+  ]);
+});

@@ -78,7 +78,8 @@ function requireObject(value, name) {
  * @param {number} [input.specialDividends=0] 特別分配金の総額（再投資分を含む、額面）
  * @param {number} [input.reinvestedDividends=0] 分配金のうち再投資された額
  * @param {number|null} [input.acquisitionCost=null] 取得総額（平均取得単価×保有数量）。
- *   不明な場合は null。取得利回りの分母に使う。
+ *   不明な場合は null。yieldDenominator が未指定・null の場合の
+ *   取得利回りの分母（フォールバック先）に使う。
  * @param {Array<object>|null} [input.dividendPayments=null] 配当・分配金の
  *   支払いごとの明細（summarizeDividendPayments 参照）。渡した場合は
  *   ordinaryDividends / specialDividends / reinvestedDividends を明細から
@@ -90,23 +91,39 @@ function requireObject(value, name) {
  *   分母を普通分配金の各支払いの対象数量×平均取得価格の平均で按分するために使う。
  * @param {number} [input.unitBasis=1] 価格の単位数量。株式は1、投資信託は
  *   10000（1万口あたり表示）とする。
+ * @param {number|null} [input.yieldDenominator] 解決済みの取得利回りの分母。
+ *   resolveAnnualDividends（明細優先・年次入力フォールバック）の戻り値を
+ *   そのままスプレッドして渡す想定で、指定時は acquisitionCost より優先する
+ *   （按分後の分母が取得総額と違っても按分値で割る）。null で
+ *   acquisitionCost がある場合は、取得総額へフォールバックして概算扱いとする。
+ *   dividendPayments との同時指定はエラーとする（明細を渡した場合は
+ *   computeAnnual の中で集計・按分するため）。
+ * @param {boolean} [input.yieldApproximate] 解決済みの概算フラグ。
+ *   省略時は年次入力フォールバックとして、普通分配金が正なら true とする。
+ *   按分済みの分母を正確な値として扱いたい場合は false を明示すること
+ *   （resolveAnnualDividends の戻り値をスプレッドすれば自動で入る）。
+ * @param {boolean} [input.yieldDenominatorFallback] 解決済みの
+ *   分母フォールバックフラグ。省略時は true（取得総額フォールバック扱い）。
  * @returns {{dividends: number, priceGain: number, total: number,
  *   yieldOnCost: number|null, acquisitionCost: number|null,
  *   yieldDenominator: number|null, yieldApproximate: boolean,
  *   yieldDenominatorFallback: boolean}}
  *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
- *   であること。普通分配金0円の年は個別利回り0%で概算マーカー不要だが、
- *   合計利回りでは分母の根拠として概算伝播に使う。
+ *   であること。分母が分かる普通分配金0円の年は個別利回り0%で
+ *   概算マーカー不要だが、合計利回りでは分母の根拠として概算伝播に使う。
  *   dividends は配当・分配金列、priceGain は上昇価値、total は合計、
- *   yieldOnCost は取得利回り（分母が不明・0以下の場合は null）。
+ *   yieldOnCost は取得利回り（分母が不明・0以下の場合は、普通分配金が
+ *   0円の年でも 0% ではなく null とし、表示は N/A とする。0% になるのは
+ *   分母が正の値として分かる場合だけである）。
  *   acquisitionCost は取得利回りの分母として使った額を返す（不明なら null）。
  *   明細から按分した場合はその按分後の分母になる。これにより、戻り値を
  *   そのまま aggregateRows の行として渡しても合計取得利回りが計算できる
  *   （付け直し忘れで黙って null にならない）。
- *   yieldDenominator は分母そのもの、yieldApproximate は対象数量や
- *   平均取得価格が不明で取得総額にフォールバックした概算かどうか。
+ *   yieldDenominator は分母そのもの、yieldApproximate は按分できず
+ *   取得総額にフォールバックした（年次入力フォールバックを含む）概算かどうか。
  * @throws {TypeError} 入力がオブジェクトでない、数値が有限でない、
- *   または明細と合計額が同時指定された場合
+ *   明細と合計額が同時指定された場合、または明細と解決済みの
+ *   分母・フラグが同時指定された場合
  * @throws {RangeError} 負数が渡された場合、または再投資額が分配総額を超える場合
  */
 export function computeAnnual(input) {
@@ -146,7 +163,40 @@ export function computeAnnual(input) {
     throw new TypeError('year must be an integer or null');
   }
 
-  let yieldDenominator = acquisitionCost;
+  // resolveAnnualDividends などで解決済みの分母・フラグ。
+  // undefined は未指定として扱う（スプレッドで入る値も含め、明示値だけを見る）
+  const hasResolvedDenominator =
+    Object.hasOwn(input, 'yieldDenominator') &&
+    input.yieldDenominator !== undefined;
+  const hasResolvedApproximate =
+    Object.hasOwn(input, 'yieldApproximate') &&
+    input.yieldApproximate !== undefined;
+  const hasResolvedFallback =
+    Object.hasOwn(input, 'yieldDenominatorFallback') &&
+    input.yieldDenominatorFallback !== undefined;
+  if (hasResolvedDenominator && input.yieldDenominator !== null) {
+    requireNonNegative(input.yieldDenominator, 'yieldDenominator');
+  }
+  for (const [name, present] of [
+    ['yieldApproximate', hasResolvedApproximate],
+    ['yieldDenominatorFallback', hasResolvedFallback],
+  ]) {
+    if (present && typeof input[name] !== 'boolean') {
+      throw new TypeError(`${name} must be a boolean`);
+    }
+  }
+  if (
+    dividendPayments !== null &&
+    (hasResolvedDenominator || hasResolvedApproximate || hasResolvedFallback)
+  ) {
+    throw new TypeError(
+      'yieldDenominator / yieldApproximate / yieldDenominatorFallback ' +
+        'must not be combined with dividendPayments ' +
+        '(computeAnnual resolves them from the payments)',
+    );
+  }
+
+  let yieldDenominator = null;
   let yieldApproximate = false;
   let yieldDenominatorFallback = false;
   if (dividendPayments !== null) {
@@ -178,6 +228,30 @@ export function computeAnnual(input) {
   requireNonNegative(ordinaryDividends, 'ordinaryDividends');
   requireNonNegative(specialDividends, 'specialDividends');
   requireNonNegative(reinvestedDividends, 'reinvestedDividends');
+
+  if (dividendPayments === null) {
+    // 明細なしの年次入力は、resolveAnnualDividends のフォールバックと
+    // 同じ扱いにする。解決済みの分母・フラグが渡されていればそれを優先し、
+    // なければ取得総額を分母とする概算（普通分配金0円なら概算マーカー不要）
+    // とする。これにより、解決結果をスプレッドした場合と年次入力を
+    // 直接渡した場合で利回りとフラグが食い違わない。
+    yieldDenominator = hasResolvedDenominator
+      ? input.yieldDenominator
+      : acquisitionCost;
+    yieldApproximate = hasResolvedApproximate
+      ? input.yieldApproximate
+      : ordinaryDividends > 0;
+    yieldDenominatorFallback = hasResolvedFallback
+      ? input.yieldDenominatorFallback
+      : true;
+    if (yieldDenominator === null && acquisitionCost !== null) {
+      // 解決時点で分母不明（null）でも、取得総額が渡されていれば
+      // 黙って null にせず取得総額へフォールバックして概算扱いにする
+      yieldDenominator = acquisitionCost;
+      yieldApproximate = ordinaryDividends > 0;
+      yieldDenominatorFallback = true;
+    }
+  }
   if (reinvestedDividends > ordinaryDividends + specialDividends) {
     throw new RangeError(
       'reinvestedDividends must not exceed ordinaryDividends + specialDividends',
@@ -514,8 +588,9 @@ function normalizeDividendPayment(payment, index, unitBasis) {
  *   yieldDenominator: number|null, yieldApproximate: boolean,
  *   yieldDenominatorFallback: boolean}}
  *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
- *   であること。普通分配金0円の年は個別利回り0%で概算マーカー不要だが、
- *   合計利回りでは分母の根拠として概算伝播に使う。
+ *   であること。分母が分かる普通分配金0円の年は個別利回り0%で
+ *   概算マーカー不要だが、合計利回りでは分母の根拠として概算伝播に使う。
+ *   分母が不明・0以下の場合は普通分配金0円でも利回りは null（N/A）とする。
  * @throws {TypeError} 明細やオプションが不正な場合
  * @throws {RangeError} 負数、または再投資額が受取額を超える場合
  */
@@ -584,8 +659,9 @@ export function summarizeDividendPayments(payments, options = {}) {
       ordinaryCosts.length;
   } else if (acquisitionCost !== null) {
     // 按分できない場合は取得総額で割る概算にフォールバックする。
-    // 普通分配金が0円の年（明細なし・特別分配金のみ含む）は利回り0%で
-    // 確定するため、分母は取得総額とし概算マーカーは付けない。
+    // 普通分配金が0円の年（明細なし・特別分配金のみ含む）は、分母が
+    // 分かれば利回り0%で確定するため、分母は取得総額とし概算マーカーは
+    // 付けない（分母自体が不明な場合は上の分岐に入らず null のまま）。
     yieldDenominator = acquisitionCost;
     yieldDenominatorFallback = true;
     yieldApproximate = ordinaryDividends > 0;
@@ -613,6 +689,11 @@ export function summarizeDividendPayments(payments, options = {}) {
  * 明細がある年は明細合計だけを使い、年次データへ直接入力された合計額は
  * 使わない（二重計上防止）。明細がない年だけフォールバック値を使う。
  * 表示側は source を見て、どちらの値か分かるようにすること。
+ *
+ * 戻り値は computeAnnual へそのままスプレッドして渡せる
+ * （computeAnnual({ ...年次入力, ...解決結果 })）。その場合、按分後の
+ * yieldDenominator と概算フラグが取得総額より優先され、computeAnnual の
+ * 戻り値を aggregateRows へ渡すまで分母と概算伝播が保たれる。
  *
  * @param {object} input
  * @param {Array<object>} [input.dividendPayments=[]] 明細の配列
