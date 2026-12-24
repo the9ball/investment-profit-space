@@ -295,3 +295,50 @@ test('aggregateRows: 全件評価不明なら合計も null（N/A）で部分集
   assert.equal(noneHeld.includedCount, 0);
   assert.equal(noneHeld.excludedCount, 0);
 });
+
+test('computeAnnual の結果をそのまま aggregateRows に渡しても合計利回りが出る', () => {
+  const a = computeAnnual({
+    beginValue: 200_000,
+    endValue: 200_000,
+    ordinaryDividends: 5_000,
+    acquisitionCost: 200_000,
+  });
+  const b = computeAnnual({
+    beginValue: 300_000,
+    endValue: 330_000,
+    acquisitionCost: 300_000,
+  });
+  // 戻り値に acquisitionCost が含まれるため、付け直しなしで集計できる
+  assert.equal(a.acquisitionCost, 200_000);
+  const result = aggregateRows(
+    [
+      { held: true, ...a },
+      { held: true, ...b },
+    ],
+    { period: 'annual' },
+  );
+  assert.equal(result.dividends, 5_000);
+  assert.equal(result.total, 35_000);
+  // 合計利回り = 合計配当 5,000 ÷ 合計取得総額 500,000
+  assert.equal(result.yieldOnCost, 0.01);
+  assert.equal(result.yieldPartial, false);
+  assert.equal(result.yieldIncludedCount, 2);
+
+  // 取得総額が不明な行は null のまま渡り、部分集計として明示される
+  const unknown = computeAnnual({
+    beginValue: 100_000,
+    endValue: 100_000,
+    ordinaryDividends: 3_000,
+  });
+  assert.equal(unknown.acquisitionCost, null);
+  const partial = aggregateRows(
+    [
+      { held: true, ...a },
+      { held: true, ...unknown },
+    ],
+    { period: 'annual' },
+  );
+  assert.equal(partial.yieldOnCost, 0.025);
+  assert.equal(partial.yieldPartial, true);
+  assert.equal(partial.yieldIncludedCount, 1);
+});

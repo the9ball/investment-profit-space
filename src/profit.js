@@ -79,9 +79,13 @@ function requireObject(value, name) {
  * @param {number} [input.reinvestedDividends=0] 分配金のうち再投資された額
  * @param {number|null} [input.acquisitionCost=null] 取得総額（平均取得単価×保有数量）。
  *   不明な場合は null。取得利回りの分母に使う。
- * @returns {{dividends: number, priceGain: number, total: number, yieldOnCost: number|null}}
+ * @returns {{dividends: number, priceGain: number, total: number,
+ *   yieldOnCost: number|null, acquisitionCost: number|null}}
  *   dividends は配当・分配金列、priceGain は上昇価値、total は合計、
  *   yieldOnCost は取得利回り（取得総額が不明・0以下の場合は null）。
+ *   acquisitionCost は入力された取得総額をそのまま返す（不明なら null）。
+ *   これにより、戻り値をそのまま aggregateRows の行として渡しても
+ *   合計取得利回りが計算できる（付け直し忘れで黙って null にならない）。
  * @throws {TypeError} 入力がオブジェクトでない、または数値が有限でない場合
  * @throws {RangeError} 負数が渡された場合、または再投資額が分配総額を超える場合
  */
@@ -124,7 +128,7 @@ export function computeAnnual(input) {
       ? ordinaryDividends / acquisitionCost
       : null;
 
-  return { dividends, priceGain, total, yieldOnCost };
+  return { dividends, priceGain, total, yieldOnCost, acquisitionCost };
 }
 
 /**

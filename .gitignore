@@ -1,17 +1,29 @@
 # 実データ混入防止:
 # 証券会社からダウンロードしたCSVや、アプリのエクスポートには
 # 保有銘柄・金額などの個人データが含まれるため、決してコミットしない。
+# 拡張子・ファイル名の大文字小文字の違いでもすり抜けないよう、
+# 文字クラスで大文字小文字の両方を指定する。
 # テスト用ダミーフィクスチャを置く場合のみ、個別に例外を追加すること。
-*.csv
-*.tsv
-export*.json
-exports/
-data/
-*.local.json
+*.[cC][sS][vV]
+*.[tT][sS][vV]
+*.[xX][lL][sS]
+*.[xX][lL][sS][xX]
+[eE][xX][pP][oO][rR][tT]*.[jJ][sS][oO][nN]
+*.[lL][oO][cC][aA][lL].[jJ][sS][oO][nN]
+# 実データ入りの画像（スクリーンショット等）も入れない
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[gG][iI][fF]
+*.[wW][eE][bB][pP]
+*.[hH][eE][iI][cC]
+# ルート直下のデータ置き場のみ対象にする（src 配下のコード用ディレクトリは無視しない）
+/[eE][xX][pP][oO][rR][tT][sS]/
+/[dD][aA][tT][aA]/
 
 # 秘密情報
-.env
-.env.*
+.[eE][nN][vV]
+.[eE][nN][vV].*
 
 # Node.js
 node_modules/
