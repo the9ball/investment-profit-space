@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  combineHoldingSnapshots,
+  parseHoldingCsv,
+  parseRealizedPlCsv,
+  summarizeRealizedPl,
+} from '../src/holding-csv.js';
+import { estimateDividendPayments } from '../src/dividend-estimate.js';
+
+// ダミーサンプルと同形式で、値を変えて再作成したフィクスチャ。
+// SBI形式はShift_JISバイト列のためbase64で保持する。
+const SBI_HOLDINGS_BASE64 =
+  'DQqV25dMj9iMlIjql5cNCg0KipSOroFpk8GS6JdhguiBao2HjHYNCg0KlV2Jv4p6jYeMdiyVXYm/kbmJdo2HjHYNCjMwMDAwMCwwDQoNCoqUjq6BaZPBkuiXYYLogWoNCg0KlsGVv4NSgVuDaCyWwZW/lryPzCyV25dMipSQlCyUhItwko2VtpKGLI7mk76SUIm/LIy7jd2SbCyO5pO+i+CKeiyVXYm/inoslV2Jv5G5iXYNCiI4ODgwIiwig1+DfoFbj6SOliIsMTAwLCwxMDAwLDEyMDAwLDEwMDAwMCwxMjAwMDAsKzIwMDAwIA0KDQqTio6RkE2R9YFpi+CKei+TwZLol2GC6IFqDQoNCoN0g0CDk4NolrwslduXTIz7kJQslISLcJKNlbaShiyO5pO+klCJvyyK7o+Aib+KeiyO5pO+i+CKeiyVXYm/inoslV2Jv5G5iXYslaqUeovgjvOO5pX7lkANCiKDX4N+gVuTipBNgmEiLDIwMDAwjPssLDEwMDAwLDExMDAwLDIwMDAwLDIyMDAwLCsyMDAwLI3Ek4qOkQ0K';
+
+const RAKUTEN_STOCK_HOLDINGS = [
+  '■現在の評価額合計［円］,,"460,000"',
+  '■特定口座',
+  '',
+  '銘柄コード,銘柄名,保有数量［株］,執行中［株］,(内訳　通常数量[株]),(内訳　積立数量[株]),平均取得価額［円］,取得総額［円］,現在値［円］,現在値（前日比）［円］,時価評価額［円］,評価損益［円］',
+  '"8880","ダミー商事","100","0","100","0","1,000.00","100,000","1,200.0","0.0","120,000","20,000"',
+  ',,,,,,特定口座合計,"100,000",,,"120,000","20,000"',
+  '',
+  '■NISA成長投資枠',
+  '',
+  '銘柄コード,銘柄名,保有数量［株］,執行中［株］,(内訳　保護預り数量[株]),(内訳　通常数量[株]),(内訳　積立数量[株]),(内訳　共有口座数量[株]),平均取得価額［円］,保護預り平均取得価額［円］,共有口座平均取得価額［円］,取得総額［円］,現在値［円］,現在値（前日比）［円］,時価評価額［円］,評価損益［円］,保護預り評価損益［円］,共有口座評価損益［円］',
+  '"8880","ダミー商事","100","0","-","100","0","-","1,400.00","-","-","140,000","1,200.0","0.0","120,000","-20,000","-","-"',
+  ',,,,,,,,,,NISA成長投資枠口座合計,"140,000",,,"120,000","-20,000"',
+].join('\r\n');
+
+const RAKUTEN_FUND_HOLDINGS = [
+  '投資信託種別,口座区分,ファンド,分配金コース,保有数量[口],(内訳　通常数量[口]),(内訳　積立数量[口]),平均取得価額[円],取得総額[円],基準価額[円],基準価額(前日比)[円],基準価額(前月比)[円],時価評価額[円],評価損益[円],評価損益[％],トータルリターン[円],通貨単位,未収分配金,参考為替レート,時価評価額[外貨],合計額[円]',
+  '"投資信託","特定","ダミー投信Ｂ","再投資型","20,000","20,000","0","10,000.00","20,000","11,000","50","200","22,000","2,000","10.00","2,000","-","-","-","-","-"',
+  '"投資信託","NISAつみたて投資枠","ダミー投信Ｂ","再投資型","10,000","0","10,000","13,000.00","13,000","11,000","50","200","11,000","-2,000","-15.38","-2,000","-","-","-","-","-"',
+].join('\r\n');
+
+const RAKUTEN_STOCK_REALIZED = [
+  '約定日,受渡日,銘柄コード,銘柄名,口座,信用区分,取引,数量[株],売却/決済単価[円],売却/決済額[円],平均取得価額[円],実現損益[円]',
+  '"2024/02/05","2024/02/07","8880","ダミー商事","特定","-","売付","100","1,200.0","120,000","1,000.00","20,000"',
+  '"2024/03/04","2024/03/06","8880","ダミー商事","NISA成長投資枠","-","売付","50","900.0","45,000","1,000.00","-5,000"',
+].join('\r\n');
+
+const RAKUTEN_FUND_REALIZED = [
+  '約定日,受渡日,ファンド名,分配金,口座,取引,数量[口],為替レート［円］,解約単価［円］,解約額［円］,平均取得価額［円］,実現損益［円］',
+  '"2024/2/5","2024/2/9","ダミー投信Ｂ","再投資型","特定","解約","20,000","-","12,000","24,000","10,000.00","4,000"',
+].join('\r\n');
+
+test('SBI保有形式: セクションを読み、開始スナップショットにする', () => {
+  const bytes = Uint8Array.from(
+    atob(SBI_HOLDINGS_BASE64),
+    (ch) => ch.charCodeAt(0),
+  );
+  const result = parseHoldingCsv(bytes, { asOfDate: '2020-12-31' });
+  assert.equal(result.format, 'sbi-holdings');
+  assert.equal(result.encoding, 'shift_jis');
+  assert.equal(result.snapshot.positions.length, 2);
+  const fund = result.snapshot.positions.find((p) => p.assetType === 'fund');
+  assert.equal(fund.quantity, 20000);
+  assert.equal(fund.averagePrice, 10000);
+  assert.equal(fund.currentPrice, 11000);
+});
+
+test('楽天国内株保有形式: 口座セクションをまたいで同じ銘柄を合算する', () => {
+  const result = parseHoldingCsv(RAKUTEN_STOCK_HOLDINGS, {
+    asOfDate: '2020-12-31',
+  });
+  assert.equal(result.format, 'rakuten-stock-holdings');
+  assert.equal(result.snapshot.positions.length, 1);
+  const [position] = result.snapshot.positions;
+  assert.equal(position.quantity, 200);
+  // 100株×1,000円と100株×1,400円の加重平均。
+  assert.equal(position.averagePrice, 1200);
+  assert.equal(JSON.stringify(result).includes('NISA'), false);
+});
+
+test('楽天投信保有形式: 口座区分違いを合算する', () => {
+  const result = parseHoldingCsv(RAKUTEN_FUND_HOLDINGS, {
+    asOfDate: '2020-12-31',
+  });
+  assert.equal(result.format, 'rakuten-fund-holdings');
+  const [position] = result.snapshot.positions;
+  assert.equal(position.quantity, 30000);
+  assert.equal(position.averagePrice, 11000);
+});
+
+test('保有スナップショットを配当推定の起点に使える', () => {
+  const { snapshot } = parseHoldingCsv(RAKUTEN_STOCK_HOLDINGS, {
+    asOfDate: '2020-12-31',
+  });
+  const { payments } = estimateDividendPayments({
+    snapshot,
+    trades: [],
+    events: [
+      {
+        assetType: 'stock',
+        code: '8880',
+        name: 'ダミー商事',
+        recordDate: '2021-03-31',
+        paymentDate: '2021-06-25',
+        amountPerUnit: 30,
+        source: 'dummy-public',
+      },
+    ],
+  });
+  assert.equal(payments[0].eligibleQuantity, 200);
+  assert.equal(payments[0].amount, 6000);
+});
+
+test('複数スナップショットの合算は基準日が同じ場合だけ', () => {
+  const a = parseHoldingCsv(RAKUTEN_STOCK_HOLDINGS, {
+    asOfDate: '2020-12-31',
+  }).snapshot;
+  const b = parseHoldingCsv(RAKUTEN_FUND_HOLDINGS, {
+    asOfDate: '2020-12-31',
+  }).snapshot;
+  const combined = combineHoldingSnapshots([a, b]);
+  assert.equal(combined.positions.length, 2);
+  assert.throws(
+    () => combineHoldingSnapshots([a, { ...b, asOfDate: '2021-01-31' }]),
+    /same asOfDate/,
+  );
+});
+
+test('実現損益CSVを読み、年ごとに集計できる', () => {
+  const stock = parseRealizedPlCsv(RAKUTEN_STOCK_REALIZED);
+  assert.equal(stock.format, 'rakuten-stock-realized-pl');
+  assert.equal(stock.records.length, 2);
+  assert.equal(JSON.stringify(stock).includes('NISA'), false);
+  assert.deepEqual(summarizeRealizedPl(stock.records, 2024), {
+    realizedPl: 15000,
+    recordCount: 2,
+    unknownCount: 0,
+  });
+  const fund = parseRealizedPlCsv(RAKUTEN_FUND_REALIZED);
+  assert.equal(fund.format, 'rakuten-fund-realized-pl');
+  assert.equal(fund.records[0].realizedPl, 4000);
+  assert.equal(fund.records[0].averageAcquisitionPrice, 10000);
+});
