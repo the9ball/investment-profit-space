@@ -41,10 +41,18 @@ def main() -> int:
 
     try:
         raw = json.loads(Path(args.state).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         print("error: cannot read state JSON", file=sys.stderr)
         return 1
-    data = raw.get("data", raw) if isinstance(raw, dict) else None
+    if isinstance(raw, dict) and "data" in raw:
+        # data と同階層の未知キーは、バックアップから欠落しても気付けないため
+        # エラーにする（許可リスト検査の趣旨）。
+        if set(raw) - {"data"}:
+            print("error: unknown top-level keys", file=sys.stderr)
+            return 1
+        data = raw["data"]
+    else:
+        data = raw if isinstance(raw, dict) else None
     if not isinstance(data, dict):
         print("error: unexpected state shape", file=sys.stderr)
         return 1
@@ -57,16 +65,27 @@ def main() -> int:
             print(f"error: state key {key} must be a list", file=sys.stderr)
             return 1
     export = {k: data[k] for k in COUNT_KEYS}
-    payload = json.dumps(export, ensure_ascii=False, separators=(",", ":")).encode()
+    try:
+        payload = json.dumps(
+            export, ensure_ascii=False, separators=(",", ":")).encode()
+    except (TypeError, ValueError):
+        print("error: state is not JSON serializable", file=sys.stderr)
+        return 1
     out = Path(args.out)
     if not (out.name.endswith(".zip") or out.name.endswith(".json.gz")):
         print("error: --out must end with .zip or .json.gz", file=sys.stderr)
         return 1
-    out.parent.mkdir(parents=True, exist_ok=True)
     try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # 排他的新規作成。POSIXでは作成時点から0600になる。Windowsでは
+        # mode指定が効かず本人限定権限にならないため、Windowsで生成する
+        # 場合は保存先フォルダのACLで制限すること（README参照）。
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         print("error: output already exists", file=sys.stderr)
+        return 1
+    except OSError:
+        print("error: cannot create output", file=sys.stderr)
         return 1
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -82,10 +101,15 @@ def main() -> int:
         print("error: failed to write export", file=sys.stderr)
         return 1
     counts = {k: len(export[k]) for k in COUNT_KEYS}
+    try:
+        archive_bytes = out.stat().st_size
+    except OSError:
+        print("error: cannot stat output", file=sys.stderr)
+        return 1
     print(json.dumps({
         "counts": counts,
         "json_bytes": len(payload),
-        "archive_bytes": out.stat().st_size,
+        "archive_bytes": archive_bytes,
     }))
     return 0
 

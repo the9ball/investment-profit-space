@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,9 @@ class BuildExportTest(unittest.TestCase):
             out = Path(td) / "backup.zip"
             result = self.run_tool(STATE, out)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                # Windowsではmode指定が効かない（READMEに注意を記載）。
+                self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             with zipfile.ZipFile(out) as zf:
                 data = json.loads(zf.read(zf.namelist()[0]))
             self.assertNotIn("annualViews", data)
@@ -51,6 +54,26 @@ class BuildExportTest(unittest.TestCase):
             self.assertNotEqual(
                 self.run_tool(STATE, Path(td) / "x.json").returncode, 0)
             self.assertFalse((Path(td) / "x.zip").exists())
+
+    def test_unknown_top_level_key_beside_data_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "x.zip"
+            result = self.run_tool({"data": STATE, "extra": 1}, out)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(out.exists())
+            ok = self.run_tool({"data": STATE}, Path(td) / "ok.zip")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_invalid_utf8_state_fails_without_traceback(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            state_path.write_bytes(b"\xff\xfe{")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--state", str(state_path),
+                 "--out", str(Path(td) / "x.zip")],
+                capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
