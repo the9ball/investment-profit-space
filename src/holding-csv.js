@@ -18,7 +18,10 @@
  * 口座区分（特定口座、NISA口座など）は読み捨て、同じ銘柄は
  * 合算する。識別子は出力しない。外貨建ての投資信託は対象外とし、
  * 通貨が円以外、または為替レートか外貨の金額に0でない値がある
- * 保有行は、円建てとして取り込まず警告に回す。
+ * 保有行は、円建てとして取り込まず警告に回す。SBI形式のセクション
+ * 見出し・合計行・評価額合計の表示行は明細ではないため警告にせず
+ * 読み飛ばす。判定は行の形を組み合わせて狭くし、銘柄名に「合計」を
+ * 含むだけの明細行は従来どおり警告に回す。
  */
 
 import { instrumentKey, normalizeInstrumentName } from './trade-csv.js';
@@ -247,11 +250,84 @@ function foreignHoldingReason(cells, columns) {
       'foreign-currency amount present';
 }
 
+function isNumericCell(cell) {
+  if (!cell) {
+    return false;
+  }
+  try {
+    return parseNumber(cell, 'cell') !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * SBI保有形式の明細ではない行（セクション見出し、合計行、評価額合計の
+ * ラベル行）かどうかを判定する。銘柄名に「合計」を含むだけでは明細を
+ * 消さないよう、行頭の形・コード有無・数量列・残りの列を組み合わせて
+ * 狭く判定する。評価額合計の金額行は、ラベル行の直後という文脈で
+ * 呼び出し側が読み飛ばす（行の形だけでは投信形式で数量として読めて
+ * しまうため）。
+ */
+function isSbiNonDetailRow(cells, columns, name, code, quantity) {
+  const first = cells[0] ?? '';
+  const rest = cells.slice(1);
+  const section =
+    '(?:株式|投資信託|債券|外国株式|外国債券|外国投資信託|MMF|MRF)';
+  // セクション見出し: 「投資信託（金額/特定預り）」など、残りの列が空。
+  if (new RegExp(`^${section}(?:（[^）]*）)?$`).test(first) &&
+      rest.every((cell) => cell === '')) {
+    return true;
+  }
+  // 合計行: 「投資信託（金額/特定預り）合計」など。株式形式では
+  // 銘柄名称列が空か合計ラベルの場合だけとし、コードと銘柄名がある
+  // 明細行は対象にしない。
+  if (new RegExp(`^${section}(?:（[^）]*）)?合計$`).test(first) &&
+      (columns.code < 0 || !name || name.endsWith('合計'))) {
+    return true;
+  }
+  // 評価額合計のラベル行。直後の金額行は呼び出し側で読み飛ばす。
+  if (first === '評価額合計' && (cells[1] ?? '') === '評価損益合計') {
+    return true;
+  }
+  return false;
+}
+
+function isSbiSummaryLabelRow(cells) {
+  return (cells[0] ?? '') === '評価額合計' &&
+    (cells[1] ?? '') === '評価損益合計';
+}
+
+/**
+ * 評価額合計ラベルの直後の金額行かどうか。数値・%付き数値・-・空欄
+ * だけで構成され、数値が1つ以上ある行を金額行とする。銘柄名らしい
+ * 文字列がある行は明細として扱う。
+ */
+function isSbiSummaryAmountRow(cells) {
+  const nonEmpty = cells.filter((cell) => cell !== '');
+  if (nonEmpty.length === 0) {
+    return false;
+  }
+  let hasNumber = false;
+  for (const cell of nonEmpty) {
+    if (cell === '-' || cell === '--') {
+      continue;
+    }
+    if (/^[+-]?[\d,]+(?:\.\d+)?%?$/.test(cell)) {
+      hasNumber = true;
+      continue;
+    }
+    return false;
+  }
+  return hasNumber;
+}
+
 function parseSbiHoldings(rows) {
   const positions = [];
   const warnings = [];
   let mode = null;
   let columns = null;
+  let expectSummaryAmount = false;
   for (const [rowIndex, row] of rows.entries()) {
     const line = rowIndex + 1;
     const cells = row.map((cell) => cell.trim());
@@ -279,16 +355,45 @@ function parseSbiHoldings(rows) {
       };
       continue;
     }
-    if (mode === null || cells.every((cell) => cell === '')) {
+    if (cells.every((cell) => cell === '')) {
+      continue;
+    }
+    if (expectSummaryAmount) {
+      expectSummaryAmount = false;
+      if (isSbiSummaryAmountRow(cells)) {
+        continue;
+      }
+    }
+    if (mode === null) {
+      if (isSbiSummaryLabelRow(cells)) {
+        expectSummaryAmount = true;
+      }
       continue;
     }
     const name = cells[columns.name] ?? '';
     const code = columns.code >= 0 ? cells[columns.code] || null : null;
     const quantity = parseQuantity(cells[columns.quantity]);
+    if (isSbiNonDetailRow(cells, columns, name, code, quantity)) {
+      // 見出し・合計行はその行だけ読み飛ばす。セクションの列構成は
+      // 維持し、ヘッダーが再掲されれば置き換わる。ヘッダー再掲なしで
+      // 明細が続く形式でも、後続明細を無言で消さないためである。
+      if (isSbiSummaryLabelRow(cells)) {
+        expectSummaryAmount = true;
+      }
+      continue;
+    }
     if (!name && !code && quantity === null) {
-      // セクション見出しや合計行で明細が終わる。
-      mode = null;
-      columns = null;
+      const priceCells = [columns.averagePrice, columns.currentPrice]
+        .filter((index) => index >= 0)
+        .map((index) => cells[index] ?? '');
+      if (priceCells.every((cell) => cell === '')) {
+        // 未認識の区切り行はその行だけ読み飛ばし、列構成は維持する。
+        // ヘッダー再掲なしで明細が続いても無言で消さないためである。
+        continue;
+      }
+      // 価格列に値があるのに銘柄・数量が読めない行は、区切りとして
+      // 無言で消さず警告に回す。
+      warnings.push({ line, reason: 'unreadable quantity' });
       continue;
     }
     if (!name || quantity === null || quantity < 0) {

@@ -13,6 +13,13 @@
  * 株式分割・併合は反映できないため、分割・併合があった銘柄は
  * スナップショットを取り直すか、数量と平均取得価格を比率に合わせて
  * 手入力で補正する必要がある（docs/design.md の制約を参照）。
+ *
+ * 再投資取引（kind=reinvest）は分配イベント自体とは別に数量と個別元本を
+ * 更新する。分配イベントは数量を増やさないため二重に増えない。推定明細
+ * には、決算日以降・次回決算日より前の同じ銘柄の再投資取引の金額合計を
+ * 推定分配総額で頭打ちにして reinvestedAmount として紐付け、普通／特別
+ * へ比例配分する。入庫（kind=transfer_in）は単価があれば加重平均に使い、
+ * なければ平均取得価格を不明にする。
  */
 
 import { instrumentKey } from './trade-csv.js';
@@ -74,6 +81,18 @@ function normalizeTrade(trade, index) {
   if (trade.side !== 'buy' && trade.side !== 'sell') {
     throw new TypeError(`${name}.side must be 'buy' or 'sell'`);
   }
+  // kind がない既存明細は通常売買として扱う。再投資と入庫は数量が
+  // 増えるため side=buy でなければならない。
+  const kind = trade.kind ?? trade.side;
+  const kindSide = {
+    buy: 'buy',
+    sell: 'sell',
+    reinvest: 'buy',
+    transfer_in: 'buy',
+  }[kind];
+  if (kindSide === undefined || kindSide !== trade.side) {
+    throw new TypeError(`${name}.kind is inconsistent with side`);
+  }
   const date = requireDate(trade.date, `${name}.date`);
   const settlementDate = trade.settlementDate
     ? requireDate(trade.settlementDate, `${name}.settlementDate`)
@@ -89,8 +108,17 @@ function normalizeTrade(trade, index) {
     name: trade.name ?? '',
     instrumentKey: trade.instrumentKey ?? instrumentKey(trade),
     side: trade.side,
+    kind,
     quantity: requireNonNegative(trade.quantity, `${name}.quantity`),
-    unitPrice: requireNonNegative(trade.unitPrice, `${name}.unitPrice`),
+    // 単価が不明でもよいのは入庫だけである。
+    unitPrice: trade.unitPrice === null || trade.unitPrice === undefined
+      ? kind === 'transfer_in'
+        ? null
+        : requireNonNegative(trade.unitPrice, `${name}.unitPrice`)
+      : requireNonNegative(trade.unitPrice, `${name}.unitPrice`),
+    amount: trade.amount === null || trade.amount === undefined
+      ? null
+      : requireNonNegative(trade.amount, `${name}.amount`),
   };
 }
 
@@ -100,12 +128,14 @@ function applyTrade(state, trade) {
     if (trade.quantity > 0 && totalQuantity > 0) {
       // 既存保有の平均取得価格が不明な場合は、買い増し後も不明のまま
       // とする（新規分の価格で確定扱いにしない）。
-      state.averagePrice = state.quantity === 0
-        ? trade.unitPrice
-        : state.averagePrice === null
-          ? null
-          : (state.quantity * state.averagePrice +
-              trade.quantity * trade.unitPrice) / totalQuantity;
+      state.averagePrice = trade.unitPrice === null
+        ? null
+        : state.quantity === 0
+          ? trade.unitPrice
+          : state.averagePrice === null
+            ? null
+            : (state.quantity * state.averagePrice +
+                trade.quantity * trade.unitPrice) / totalQuantity;
     }
     state.quantity = totalQuantity;
   } else {
@@ -217,6 +247,9 @@ function reverseSnapshotTrade(state, trade) {
     }
     const remaining = state.quantity - trade.quantity;
     if (remaining === 0) {
+      state.averagePrice = null;
+    } else if (trade.unitPrice === null) {
+      // 単価不明の入庫を逆反映すると、残りの平均取得価格は分からない。
       state.averagePrice = null;
     } else if (state.averagePrice !== null) {
       const priorAverage =
@@ -471,7 +504,8 @@ function normalizeEvent(event, index) {
  * 普通分配金とし、splitUnknown を true にする。
  *
  * 戻り値の明細は既存の配当明細形式（paymentDate、kind、
- * eligibleQuantity、amountPerUnit、amount）に、推定であることを示す
+ * eligibleQuantity、amountPerUnit、amount、reinvestedAmount）に、
+ * 推定であることを示す
  * estimated、source、recordDate、instrumentKey を加えたものである。
  * 保有数量が0のイベントは明細を作らず skipped に入れる。支払日を
  * 省略した明細は paymentDateEstimated が true になる。戻り値の
@@ -619,6 +653,9 @@ export function estimateDividendPayments(input) {
 
   const payments = [];
   const skipped = [];
+  // 同一銘柄・同一決算日のイベントが重複入力されても、同じ再投資額を
+  // 複数の推定明細へ二重に紐付けない。
+  const allocatedReinvest = new Map();
   for (const [eventIndex, event] of normalizedEvents.entries()) {
     if (event.recordDate <= asOfDate) {
       skipped.push({ event, reason: 'before snapshot' });
@@ -633,6 +670,44 @@ export function estimateDividendPayments(input) {
     const totalAmount = (state.quantity * event.amountPerUnit) / basis;
     const { ordinaryPerUnit, specialPerUnit, splitUnknown, averagePrice } =
       applyDistribution(state, event);
+    // 再投資取引の金額を推定明細へ紐付ける。対象は決算日以降・次回
+    // 決算日より前の同じ銘柄の再投資で、推定分配総額を超えた分は
+    // 切り捨てる（税引後再投資や推定誤差で総額を超え得るため）。
+    // 分配イベント自体は数量を増やさず、数量の増加は再投資取引が
+    // タイムライン側で担う。
+    let reinvestedTotal = 0;
+    if (event.assetType === 'fund' && totalAmount > 0) {
+      const nextEvent = normalizedEvents
+        .slice(eventIndex + 1)
+        .find((candidate) =>
+          candidate.instrumentKey === event.instrumentKey &&
+          candidate.recordDate > event.recordDate);
+      const reinvested = normalizedTrades
+        .map(({ trade }) => trade)
+        .filter((trade) =>
+          trade.kind === 'reinvest' &&
+          trade.instrumentKey === event.instrumentKey &&
+          trade.date >= event.recordDate &&
+          (nextEvent === undefined || trade.date < nextEvent.recordDate) &&
+          trade.amount !== null)
+        .reduce((sum, trade) => sum + trade.amount, 0);
+      const allocationKey = `${event.instrumentKey}|${event.recordDate}`;
+      const alreadyAllocated = allocatedReinvest.get(allocationKey) ?? 0;
+      reinvestedTotal = Math.min(
+        Math.max(reinvested - alreadyAllocated, 0),
+        totalAmount,
+      );
+      allocatedReinvest.set(
+        allocationKey,
+        alreadyAllocated + reinvestedTotal,
+      );
+    }
+    const ordinaryAmount = (state.quantity * ordinaryPerUnit) / basis;
+    const specialAmount = (state.quantity * specialPerUnit) / basis;
+    const ordinaryReinvested = totalAmount > 0
+      ? (reinvestedTotal * ordinaryAmount) / totalAmount
+      : 0;
+    const specialReinvested = reinvestedTotal - ordinaryReinvested;
 
     const base = {
       paymentDate: event.paymentDate,
@@ -654,7 +729,8 @@ export function estimateDividendPayments(input) {
         ...base,
         kind: 'ordinary',
         amountPerUnit: ordinaryPerUnit,
-        amount: (state.quantity * ordinaryPerUnit) / basis,
+        amount: ordinaryAmount,
+        reinvestedAmount: ordinaryReinvested,
       });
     }
     if (specialPerUnit > 0) {
@@ -662,7 +738,8 @@ export function estimateDividendPayments(input) {
         ...base,
         kind: 'special',
         amountPerUnit: specialPerUnit,
-        amount: (state.quantity * specialPerUnit) / basis,
+        amount: specialAmount,
+        reinvestedAmount: specialReinvested,
       });
     }
   }

@@ -106,7 +106,7 @@
 | 保有していたか | false の年は利益表に行を出さない |
 | 期首評価額 | 年内購入の場合は0 |
 | 期末評価額 | 不明な場合は空欄（N/A 扱い） |
-| 購入額 | 再投資による買付を除く |
+| 購入額 | 再投資による買付と入庫を除く。入庫は外部からの資産流入として別集計し、金額が分かる分は購入と同様に差し引く。金額不明の入庫がある年は概算か N/A とする |
 | 売却額 | |
 | 配当・分配金（年次入力） | 普通分配金・株式配当の合計。明細がある年は使わない（後述） |
 | 特別分配金（年次入力） | 同上 |
@@ -163,7 +163,7 @@
 
 ### annual_records（年次データ）
 
-`id`、`holding_id`、`year`、`held`、`begin_value`、`end_value`（null可）、`purchases`、`sales`、`ordinary_dividends`、`special_dividends`、`reinvested_dividends`、`acquisition_cost`（null可）、`source`、`external_id`、作成・更新日時。銘柄×年で一意とする。
+`id`、`holding_id`、`year`、`held`、`begin_value`、`end_value`（null可）、`purchases`（再投資・入庫を除く）、`sales`、`reinvested_amount`（再投資取引の別集計。配当側の `reinvested_dividends` と同じ再投資を指すため、年間利益の式で両方を差し引かない）、`transfer_in_amount`（入庫の金額が分かる分の別集計）、`transfer_in_unknown_count`（金額不明の入庫件数。1件以上ある年は年間利益を概算か N/A とする）、`ordinary_dividends`、`special_dividends`、`reinvested_dividends`、`acquisition_cost`（null可）、`source`、`external_id`、作成・更新日時。銘柄×年で一意とする。
 
 ### dividend_payments（配当明細）
 
@@ -173,6 +173,6 @@
 
 ## 未実装・次の段階
 
-- 楽天証券・SBI証券の取引CSV取り込みのUI組み込み。パーサと配当推定のコアはリポジトリ側に実装済みで、取り込み前プレビューと重複判定を付ける。配当・分配金は公開情報の単価からの推定とし、開始スナップショット（数量と平均取得価格）は保有残高CSVの取り込みまたは手入力を起点とする。実現損益CSVは上昇価値の内訳・検算用で、年間合計へ別途加算しない。単価イベントの自動取得はその次の段階である。
+- CSV取り込みのUIは組み込み済みである。取引明細は `kind`（buy/sell/reinvest/transfer_in）を持ち、再投資と入庫は通常の購入額に含めず別集計する。SBI保有証券一覧の見出し・合計行は警告にせず読み飛ばす。出庫やコース変更など扱いを確定できない取引は行番号付き警告に回す。配当・分配金は公開情報の単価からの推定とし、開始スナップショット（数量と平均取得価格）は保有残高CSVの取り込みまたは手入力を起点とする。実現損益CSVは上昇価値の内訳・検算用で、年間合計へ別途加算しない。単価イベントの自動取得はその次の段階である。
 - 実データ投入前に、保存先とAPIの本人認証・認可、ログやプレビュー・エクスポートへの漏洩防止、保管・削除・復元を確認する（[design.md](design.md) の投入前ゲート）。
 - 価格の自動取得はしない（前日終値程度を手入力・CSVで更新する前提）。
