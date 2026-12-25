@@ -192,6 +192,8 @@ test('楽天投信形式: 再投資をkind=reinvestの買付として取り込�
     saleCount: 0,
     reinvestCount: 1,
     transferInCount: 0,
+    stockSplitCount: 0,
+    stockSplitQuantity: 0,
   });
   // 同じ内容でも通常買付と再投資は重複として同一視しない。
   const asBuy = { ...result.trades[1], kind: 'buy' };
@@ -249,6 +251,8 @@ test('楽天国内株形式: 入庫は単価・金額不明でも取り込む', 
     saleCount: 0,
     reinvestCount: 0,
     transferInCount: 2,
+    stockSplitCount: 0,
+    stockSplitQuantity: 0,
   });
 });
 

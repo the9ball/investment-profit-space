@@ -10,16 +10,21 @@
  *
  * 口座区分（特定口座、NISA口座など）は扱わず、同じ銘柄は口座と
  * 証券会社をまたいで合算する。税金・手数料は考慮外の概算である。
- * 株式分割・併合は反映できないため、分割・併合があった銘柄は
- * スナップショットを取り直すか、数量と平均取得価格を比率に合わせて
- * 手入力で補正する必要がある（docs/design.md の制約を参照）。
+ * 株式分割は、明示分類された kind=stock_split の取引として反映する
+ * （src/stock-split.js）。分割分は数量だけを増やし、取得原価総額は
+ * 変えず、平均取得価格は比率に応じて下がる。配当対象になるのは
+ * 効力発生日（受渡日）以降の基準日からであり、効力発生日より前の
+ * 基準日では分割前の株数×分割前の配当単価で推定する。株式併合は
+ * 反映できないため、併合があった銘柄はスナップショットを取り直すか
+ * 数量と平均取得価格を比率に合わせて手入力で補正する必要がある。
  *
  * 再投資取引（kind=reinvest）は分配イベント自体とは別に数量と個別元本を
  * 更新する。分配イベントは数量を増やさないため二重に増えない。推定明細
  * には、決算日以降・次回決算日より前の同じ銘柄の再投資取引の金額合計を
  * 推定分配総額で頭打ちにして reinvestedAmount として紐付け、普通／特別
  * へ比例配分する。入庫（kind=transfer_in）は単価があれば加重平均に使い、
- * なければ平均取得価格を不明にする。
+ * なければ平均取得価格を不明にする。株式分割（kind=stock_split）は
+ * 数量だけを増やし、平均取得価格を引き下げる。
  */
 
 import { instrumentKey } from './trade-csv.js';
@@ -107,6 +112,7 @@ function normalizeTrade(trade, index) {
     sell: 'sell',
     reinvest: 'buy',
     transfer_in: 'buy',
+    stock_split: 'buy',
   }[kind];
   if (kindSide === undefined || kindSide !== trade.side) {
     throw new TypeError(`${name}.kind is inconsistent with side`);
@@ -118,6 +124,14 @@ function normalizeTrade(trade, index) {
   if (settlementDate !== null && settlementDate < date) {
     throw new TypeError(`${name}.settlementDate must not be before date`);
   }
+  const splitEffectiveDate = trade.splitEffectiveDate
+    ? requireDate(trade.splitEffectiveDate, `${name}.splitEffectiveDate`)
+    : null;
+  if (kind === 'stock_split' && settlementDate === null && splitEffectiveDate === null) {
+    throw new TypeError(
+      `${name}.settlementDate or splitEffectiveDate is required for stock_split`,
+    );
+  }
   return {
     date,
     settlementDate,
@@ -127,10 +141,11 @@ function normalizeTrade(trade, index) {
     instrumentKey: trade.instrumentKey ?? instrumentKey(trade),
     side: trade.side,
     kind,
+    splitEffectiveDate,
     quantity: requireNonNegative(trade.quantity, `${name}.quantity`),
-    // 単価が不明でもよいのは入庫だけである。
+    // 単価が不明でもよいのは入庫と株式分割だけである。
     unitPrice: trade.unitPrice === null || trade.unitPrice === undefined
-      ? kind === 'transfer_in'
+      ? kind === 'transfer_in' || kind === 'stock_split'
         ? null
         : requireNonNegative(trade.unitPrice, `${name}.unitPrice`)
       : requireNonNegative(trade.unitPrice, `${name}.unitPrice`),
@@ -141,7 +156,22 @@ function normalizeTrade(trade, index) {
 }
 
 function applyTrade(state, trade) {
-  if (trade.side === 'buy') {
+  if (trade.kind === 'stock_split') {
+    // 分割分は数量だけを増やす。取得原価総額は変わらないため、
+    // 平均取得価格は数量比で下がる。保有がない状態への分割は
+    // 明細の欠落か分類誤りなので、黙って数量だけ作らない。
+    if (state.quantity <= 0) {
+      throw new RangeError(
+        `stock split without holding for ${state.instrumentKey} on ${trade.date}`,
+      );
+    }
+    const totalQuantity = state.quantity + trade.quantity;
+    if (state.averagePrice !== null) {
+      state.averagePrice =
+        (state.quantity * state.averagePrice) / totalQuantity;
+    }
+    state.quantity = totalQuantity;
+  } else if (trade.side === 'buy') {
     const totalQuantity = state.quantity + trade.quantity;
     if (trade.quantity > 0 && totalQuantity > 0) {
       // 既存保有の平均取得価格が不明な場合は、買い増し後も不明のまま
@@ -254,7 +284,21 @@ function stateForTrade(states, trade) {
  * 再適用する。
  */
 function reverseSnapshotTrade(state, trade) {
-  if (trade.side === 'buy') {
+  if (trade.kind === 'stock_split') {
+    if (trade.quantity >= state.quantity) {
+      throw new RangeError(
+        `snapshot quantity does not reconcile with the stock split for ` +
+          `${state.instrumentKey} on ${trade.date}`,
+      );
+    }
+    const remaining = state.quantity - trade.quantity;
+    if (state.averagePrice !== null) {
+      // 取得原価総額は分割前後で同じため、平均取得価格を戻す。
+      state.averagePrice =
+        (state.quantity * state.averagePrice) / remaining;
+    }
+    state.quantity = remaining;
+  } else if (trade.side === 'buy') {
     if (trade.quantity > state.quantity) {
       throw new RangeError(
         `snapshot quantity does not reconcile with the buy for ` +
@@ -555,9 +599,13 @@ export function estimateDividendPayments(input) {
   // 受渡日、受渡日がない株式取引は約定日の翌日（約定日が基準日より
   // 前の場合だけ有効、と同等）、投資信託取引は約定日の翌日とする。
   const isEffective = (trade, recordDate) =>
-    trade.assetType === 'stock' && trade.settlementDate !== null
-      ? trade.settlementDate <= recordDate
-      : trade.date < recordDate;
+    trade.kind === 'stock_split'
+      ? // 分割株が配当対象になるのは効力発生日以降の基準日から。
+        // 効力発生日より前の基準日は分割前の株数で数える。
+        (trade.splitEffectiveDate ?? trade.settlementDate) <= recordDate
+      : trade.assetType === 'stock' && trade.settlementDate !== null
+        ? trade.settlementDate <= recordDate
+        : trade.date < recordDate;
   // スナップショットは約定基準のため、起点以前の取引は反映済みで
   // 再適用しない。ただし起点をまたぐ未受渡の株式取引（約定日が
   // asOfDate 以前で、起点時点でまだ有効でないもの）は、受渡基準の
