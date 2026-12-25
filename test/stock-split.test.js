@@ -475,3 +475,26 @@ test('分類済み明細への再実行では未一致警告を出さない', ()
   assert.deepEqual(second.unclassifiedTransferIns, []);
   assert.equal(second.trades[1].kind, 'stock_split');
 });
+
+test('非整数比率でも成立済みイベントへ追加行を吸収しない', () => {
+  // 3口座各101株・1.5分割・各50株入庫（端数0.5ずつ切り捨て）で
+  // 150株を分類保存後、同日に実移管1株が増分取り込みされても、
+  // 残り期待1.5株の端数許容に収まる形で吸収しない。
+  const trades = [
+    buy({ quantity: 303 }),
+    splitTransfer({ quantity: 50, amount: null }),
+    splitTransfer({ quantity: 50, amount: null }),
+    splitTransfer({ quantity: 50, amount: null }),
+  ];
+  const first = classifyStockSplitTransfers(trades, [{ ...event, ratio: 1.5 }]);
+  assert.equal(
+    first.trades.filter((t) => t.kind === 'stock_split').length,
+    3,
+  );
+  const second = classifyStockSplitTransfers(
+    [...first.trades, splitTransfer({ quantity: 1, amount: 2000, unitPrice: 2000 })],
+    [{ ...event, ratio: 1.5 }],
+  );
+  assert.equal(second.trades[4].kind, 'transfer_in');
+  assert.equal(second.unclassifiedTransferIns.length, 1);
+});

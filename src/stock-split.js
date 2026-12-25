@@ -279,7 +279,22 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
       .filter((trade) => trade.date < firstDate)
       .reduce((sum, trade) => sum + trade.quantity, 0);
     const prior = quantityBefore(group.code, firstDate) - alreadyBefore;
-    const expected = prior * (event.ratio - 1) - alreadyQuantity;
+    const expectedTotal = prior * (event.ratio - 1);
+    let expected = expectedTotal - alreadyQuantity;
+    // 保存済み分割行だけで、その行数の端数許容込みでイベントが
+    // 成立済みなら、残り期待増分は0として追加行を吸収しない。
+    // 非整数比率では端数切り捨て分の残り（例: 1.5株）が残り、
+    // 増分取り込みされた実移管1株がその範囲に収まってしまうため。
+    if (alreadyClassified.length > 0) {
+      const totalEpsilon = Math.max(1e-9, Math.abs(expectedTotal) * 1e-12);
+      const totalShortage = expectedTotal - alreadyQuantity;
+      const alreadySatisfied =
+        totalShortage >= -totalEpsilon &&
+        (Number.isInteger(event.ratio)
+          ? Math.abs(totalShortage) <= totalEpsilon
+          : totalShortage < alreadyClassified.length - totalEpsilon);
+      if (alreadySatisfied) expected = 0;
+    }
     // 許容誤差は端数株の現金精算で説明できる範囲だけに限る。
     // 口座（入庫行）ごとに1株未満の端数が切り捨てられる想定で、
     // 期待値より少ない方向に、差が入庫行数未満の場合だけ一致と
