@@ -27,14 +27,18 @@ jobs:
           python-version: "3.12"
       - name: Guard against tracked data files
         run: |
-          bad="$(git ls-files -ci --exclude-standard -z | tr '\0' '\n')"
-          extra="$(git ls-files -z | LC_ALL=C grep -az -iE '(^|/)\.env' | tr '\0' '\n' || true)"
-          bad="$(printf '%s\n%s\n' "$bad" "$extra" | grep -a -v '^$' | sort -u || true)"
-          if [ -n "$bad" ]; then
-            echo "Tracked files that must not be committed (see .gitignore):"
-            echo "$bad"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import re, subprocess, sys
+          def ls_files(args):
+              return subprocess.check_output(["git", "ls-files"] + args).split(b"\0")
+          bad = {p for p in ls_files(["-ci", "--exclude-standard", "-z"]) if p}
+          bad |= {p for p in ls_files(["-z"]) if re.search(rb"(^|/)\.env", p, re.I)}
+          if bad:
+              print("Tracked files that must not be committed (see .gitignore):")
+              for p in sorted(bad):
+                  print(p.decode("utf-8", "backslashreplace"))
+              sys.exit(1)
+          PY
       - name: Node tests
         run: node --test
       - name: Python tests
