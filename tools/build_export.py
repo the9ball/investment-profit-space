@@ -40,7 +40,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        raw = json.loads(Path(args.state).read_text(encoding="utf-8"))
+        raw = json.loads(Path(args.state).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         print("error: cannot read state JSON", file=sys.stderr)
         return 1

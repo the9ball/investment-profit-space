@@ -64,6 +64,19 @@ class BuildExportTest(unittest.TestCase):
             ok = self.run_tool({"data": STATE}, Path(td) / "ok.zip")
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
+    def test_bom_utf8_state_is_accepted(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            state_path.write_bytes(
+                b"\xef\xbb\xbf" + json.dumps(STATE).encode("utf-8"))
+            out = Path(td) / "x.zip"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--state", str(state_path),
+                 "--out", str(out)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(out.exists())
+
     def test_invalid_utf8_state_fails_without_traceback(self):
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "state.json"
