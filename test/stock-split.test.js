@@ -258,7 +258,7 @@ test('スナップショットが分割後の数量なら逆反映で分割前�
           code: '1111',
           name: 'ダミー',
           quantity: 300,
-          averageAcquisitionPrice: 1000,
+          averagePrice: 1000,
         },
       ],
     },
@@ -286,7 +286,162 @@ test('スナップショットが分割後の数量なら逆反映で分割前�
   });
   assert.equal(payments[0].eligibleQuantity, 100);
   assert.equal(payments[0].amount, 9000);
+  assert.equal(payments[0].averageAcquisitionPrice, 3000);
   // 基準日＝効力発生日は分割後株数で数える
   assert.equal(payments[1].eligibleQuantity, 300);
   assert.equal(payments[1].amount, 9000);
+  assert.equal(payments[1].averageAcquisitionPrice, 1000);
+});
+
+test('同日の確認済み移管は分割判定の前に除外され吸収されない', () => {
+  // 保有100株・2分割で分割入庫100株。同日に確認済みの本当の
+  // 移管1株が並んでも、合計101株で判定して両方を分割にしない。
+  const trades = [
+    buy(),
+    splitTransfer({ quantity: 100 }),
+    splitTransfer({ quantity: 1, unitPrice: 1000, amount: 1000 }),
+  ];
+  const { trades: classified, warnings, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(trades, [{ ...event, ratio: 2 }], {
+      confirmedTransfers: [
+        { code: '1111', date: '2026-03-27', quantity: 1, basis: 'confirmed' },
+      ],
+    });
+  assert.equal(classified[1].kind, 'stock_split');
+  assert.equal(classified[2].kind, 'transfer_in');
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(unclassifiedTransferIns, []);
+});
+
+test('期待値より多い入庫は端数許容で分類しない', () => {
+  const trades = [buy(), splitTransfer({ quantity: 201 })];
+  const { trades: classified, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(trades, [event]);
+  assert.equal(classified[1].kind, 'transfer_in');
+  assert.equal(unclassifiedTransferIns.length, 1);
+});
+
+test('開始スナップショットの保有は initialQuantities で明示できる', () => {
+  // 明細は分割入庫だけ。開始保有100株を明示すれば分類でき、
+  // 明示がなければ数量不一致で未分類に残る（fail-closed）。
+  const trades = [splitTransfer({ quantity: 100 })];
+  const withInitial = classifyStockSplitTransfers(
+    trades,
+    [{ ...event, ratio: 2 }],
+    { initialQuantities: { 1111: 100 } },
+  );
+  assert.equal(withInitial.trades[0].kind, 'stock_split');
+  const without = classifyStockSplitTransfers(trades, [{ ...event, ratio: 2 }]);
+  assert.equal(without.trades[0].kind, 'transfer_in');
+  assert.equal(without.unclassifiedTransferIns.length, 1);
+});
+
+test('複数行でも期待値より多い合計は分類しない', () => {
+  // 保有100株・3分割で期待増加200株。2行合計201株は端数切り捨て
+  // では説明できないため、行数未満の差でも分類しない。
+  const trades = [
+    buy(),
+    splitTransfer({ quantity: 100 }),
+    splitTransfer({ quantity: 101 }),
+  ];
+  const { trades: classified, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(trades, [event]);
+  assert.equal(classified[1].kind, 'transfer_in');
+  assert.equal(classified[2].kind, 'transfer_in');
+  assert.equal(unclassifiedTransferIns.length, 2);
+});
+
+test('同数量の確認済み移管と分割入庫は特定できなければ消費しない', () => {
+  // 分割入庫100株（金額なし）と確認済み移管100株（金額あり）が
+  // 同日・同数量。行順によらず、特定情報なしでは曖昧として
+  // 警告＋未分類に残し、移管原価を消さない。
+  for (const rows of [
+    [splitTransfer({ quantity: 100, amount: null }),
+     splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 })],
+    [splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 }),
+     splitTransfer({ quantity: 100, amount: null })],
+  ]) {
+    const { trades: classified, warnings, unclassifiedTransferIns } =
+      classifyStockSplitTransfers([buy(), ...rows], [{ ...event, ratio: 2 }], {
+        confirmedTransfers: [
+          { code: '1111', date: '2026-03-27', quantity: 100, basis: 'confirmed' },
+        ],
+      });
+    assert.equal(warnings.some((w) => w.reason === 'ambiguous confirmed transfer'), true);
+    assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+    assert.equal(unclassifiedTransferIns.length, 2);
+  }
+  // 金額で特定できれば移管だけを除外し、分割行を分類する。
+  const { trades: classified, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [buy(),
+       splitTransfer({ quantity: 100, amount: null }),
+       splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 })],
+      [{ ...event, ratio: 2 }],
+      { confirmedTransfers: [
+        { code: '1111', date: '2026-03-27', quantity: 100, amount: 100000, basis: 'confirmed' },
+      ] },
+    );
+  assert.equal(classified[1].kind, 'stock_split');
+  assert.equal(classified[2].kind, 'transfer_in');
+  assert.deepEqual(unclassifiedTransferIns, []);
+});
+
+test('浮動小数点誤差のある正確な端数分割も分類する', () => {
+  for (const [ratio, quantity] of [[1.2, 20], [1.4, 40]]) {
+    const { trades: classified } = classifyStockSplitTransfers(
+      [buy(), splitTransfer({ quantity })],
+      [{ ...event, ratio }],
+    );
+    assert.equal(classified[1].kind, 'stock_split');
+  }
+});
+
+test('整数比率では複数行でも完全一致が必要', () => {
+  const trades = [
+    buy(),
+    splitTransfer({ quantity: 100 }),
+    splitTransfer({ quantity: 99 }),
+  ];
+  const { trades: classified, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(trades, [event]);
+  assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+  assert.equal(unclassifiedTransferIns.length, 2);
+});
+
+test('曖昧な確認済み移管の候補は合計一致でも分割に吸収されない', () => {
+  // 保有100株・3分割（期待増加200株）。同日・同数量100株の
+  // 入庫2行（金額なし／あり）と識別情報なしの確認済み移管100株。
+  // 合計が期待値と一致しても両行とも未分類に残す。
+  for (const rows of [
+    [splitTransfer({ quantity: 100, amount: null }),
+     splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 })],
+    [splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 }),
+     splitTransfer({ quantity: 100, amount: null })],
+  ]) {
+    const { trades: classified, warnings, unclassifiedTransferIns } =
+      classifyStockSplitTransfers([buy(), ...rows], [event], {
+        confirmedTransfers: [
+          { code: '1111', date: '2026-03-27', quantity: 100, basis: 'confirmed' },
+        ],
+      });
+    assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+    assert.equal(unclassifiedTransferIns.length, 2);
+    assert.equal(warnings.some((w) => w.reason === 'ambiguous confirmed transfer'), true);
+  }
+});
+
+test('確認済み移管は特定度の高いものから処理され順序に依存しない', () => {
+  const rows = [
+    splitTransfer({ quantity: 100, amount: null }),
+    splitTransfer({ quantity: 100, amount: 100000, unitPrice: 1000 }),
+  ];
+  const generic = { code: '1111', date: '2026-03-27', quantity: 100, basis: 'confirmed' };
+  const specific = { ...generic, amount: 100000 };
+  for (const confirmedTransfers of [[generic, specific], [specific, generic]]) {
+    const { trades: classified, unclassifiedTransferIns } =
+      classifyStockSplitTransfers([buy(), ...rows], [event], { confirmedTransfers });
+    assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+    assert.deepEqual(unclassifiedTransferIns, []);
+  }
 });

@@ -14,7 +14,7 @@
  * - 銘柄コードが一致する
  * - 入庫の受渡日が分割イベントの受渡日（CSV上の反映日）と一致する
  * - 同じ銘柄・同じ受渡日の入庫数量の合計が、分割直前の保有数量
- *   ×（分割比率−1）と一致する（端数処理で説明できる範囲内: 差の絶対値が入庫行数未満）
+ *   ×（分割比率−1）と一致する（端数処理で説明できる範囲内: 期待値より少ない方向に差が入庫行数未満。期待値より多い場合は分類しない）
  *
  * 条件を満たさない入庫は transfer_in のまま残し、warnings と
  * unclassifiedTransferIns に返す。呼び出し側は、未分類の入庫を
@@ -90,6 +90,13 @@ function normalizeConfirmedTransfer(transfer, index) {
     code: transfer.code,
     date: requireDate(transfer.date, `${name}.date`),
     quantity: transfer.quantity,
+    // 同日・同数量の入庫が複数ある場合に行を特定するための任意項目。
+    broker: transfer.broker ?? null,
+    settlementDate: transfer.settlementDate
+      ? requireDate(transfer.settlementDate, `${name}.settlementDate`)
+      : null,
+    amount: transfer.amount ?? null,
+    unitPrice: transfer.unitPrice ?? null,
     basis: transfer.basis ?? null,
   };
 }
@@ -103,8 +110,15 @@ function normalizeConfirmedTransfer(transfer, index) {
  *   （code、effectiveDate、settlementDate（省略可）、ratio、source）
  * @param {object} [options]
  * @param {Array<object>} [options.confirmedTransfers=[]]
- *   本当の現物移管であることを確認済みの入庫（code、date、quantity）。
- *   一致した入庫は未分類として数えない
+ *   本当の現物移管であることを確認済みの入庫（code、date、quantity。
+ *   同日・同数量の入庫が複数ある場合は broker、settlementDate、
+ *   amount、unitPrice の識別情報で特定する）。分割判定の前に
+ *   除外し、未分類としても数えない（1件につき1行）。候補を
+ *   特定できない場合は消費せず、候補行を未分類・警告に残す
+ * @param {object} [options.initialQuantities={}]
+ *   開始スナップショット時点の保有数量（銘柄コード→数量）。
+ *   明細に現れない開始保有を分割直前数量へ含めるために明示する。
+ *   明示がなく明細も不足する場合は数量不一致で未分類に残る
  * @returns {{trades: Array<object>, warnings: Array<object>,
  *   unclassifiedTransferIns: Array<object>}}
  */
@@ -117,14 +131,96 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
   }
   const events = splitEvents.map(normalizeSplitEvent);
   const confirmed = (options.confirmedTransfers ?? []).map(normalizeConfirmedTransfer);
+  const initialQuantities = options.initialQuantities ?? {};
+  if (
+    initialQuantities === null ||
+    typeof initialQuantities !== 'object' ||
+    Array.isArray(initialQuantities)
+  ) {
+    throw new TypeError('options.initialQuantities must be an object');
+  }
+  for (const [code, quantity] of Object.entries(initialQuantities)) {
+    if (typeof quantity !== 'number' || !Number.isFinite(quantity) || quantity < 0) {
+      throw new TypeError(
+        `options.initialQuantities.${code} must be a non-negative number`,
+      );
+    }
+  }
   const result = trades.map((trade) => ({ ...trade }));
   const warnings = [];
+
+  // 確認済み現物移管は分割判定の前に除外する。同日に分割入庫と
+  // 本当の移管が並ぶ場合、合計で判定すると移管分まで分割に
+  // 吸収されて原価・流入額が消えるため。確認は1件につき1行だけ
+  // 消費する（内容キー＋件数維持と同じ契約）。
+  const confirmedIndexes = new Set();
+  const matchesConfirmed = (entry, trade) =>
+    entry.code === trade.code &&
+    entry.date === trade.date &&
+    entry.quantity === trade.quantity &&
+    (entry.broker === null || entry.broker === trade.broker) &&
+    (entry.settlementDate === null ||
+      entry.settlementDate === (trade.settlementDate ?? trade.date)) &&
+    (entry.amount === null || entry.amount === (trade.amount ?? null)) &&
+    (entry.unitPrice === null ||
+      entry.unitPrice === (trade.unitPrice ?? null));
+  // 行を区別する経済的な項目。候補が複数あってこれらが異なる場合、
+  // どちらが確認済み移管か特定できないため推測で消費しない。
+  const rowIdentity = (trade) =>
+    [
+      trade.broker ?? null,
+      trade.settlementDate ?? trade.date,
+      trade.amount ?? null,
+      trade.unitPrice ?? null,
+    ].join('|');
+  // 識別情報の多い確認を先に処理する。特定度の低い確認を先に
+  // 処理すると曖昧警告のまま再試行されず、順序依存になるため。
+  const specificity = (entry) =>
+    [entry.broker, entry.settlementDate, entry.amount, entry.unitPrice].filter(
+      (value) => value !== null,
+    ).length;
+  const orderedConfirmed = [...confirmed].sort(
+    (a, b) => specificity(b) - specificity(a),
+  );
+  const ambiguousIndexes = new Set();
+  for (const entry of orderedConfirmed) {
+    const candidates = result
+      .map((trade, index) => ({ trade, index }))
+      .filter(
+        ({ trade, index }) =>
+          trade.kind === 'transfer_in' &&
+          !confirmedIndexes.has(index) &&
+          matchesConfirmed(entry, trade),
+      );
+    if (candidates.length === 0) continue;
+    const identities = new Set(candidates.map(({ trade }) => rowIdentity(trade)));
+    if (identities.size > 1) {
+      // 候補行は分割判定からも外し、未分類として残す。合計が
+      // 期待値と一致しても本当の移管を分割へ吸収しないため。
+      for (const { index } of candidates) ambiguousIndexes.add(index);
+      warnings.push({
+        code: entry.code,
+        date: entry.date,
+        quantity: entry.quantity,
+        reason: 'ambiguous confirmed transfer',
+        candidateCount: candidates.length,
+      });
+      continue;
+    }
+    confirmedIndexes.add(candidates[0].index);
+  }
 
   // 同じ銘柄・同じ受渡日の入庫は、口座ごとに分かれて現れることが
   // あるため合計で判定する。
   const groups = new Map();
   result.forEach((trade, index) => {
-    if (trade.kind !== 'transfer_in' || trade.assetType !== 'stock' || !trade.code) {
+    if (
+      trade.kind !== 'transfer_in' ||
+      trade.assetType !== 'stock' ||
+      !trade.code ||
+      confirmedIndexes.has(index) ||
+      ambiguousIndexes.has(index)
+    ) {
       return;
     }
     const settlementDate = trade.settlementDate ?? trade.date;
@@ -138,7 +234,11 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
   });
 
   const quantityBefore = (code, date) => {
-    let quantity = 0;
+    // 開始スナップショット起点の保有は明細に現れないため、
+    // initialQuantities で明示された分を分割直前数量に含める。
+    // 明示がなく明細も不足している場合は数量不一致で未分類に
+    // 残り、集計に流れない（fail-closed）。
+    let quantity = initialQuantities[code] ?? 0;
     const sorted = result
       .filter((trade) => trade.assetType === 'stock' && trade.code === code)
       .sort((a, b) => a.date.localeCompare(b.date));
@@ -163,13 +263,21 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
     const expected = prior * (event.ratio - 1);
     // 許容誤差は端数株の現金精算で説明できる範囲だけに限る。
     // 口座（入庫行）ごとに1株未満の端数が切り捨てられる想定で、
-    // 合計と期待値の差の絶対値が入庫行数未満の場合だけ一致と
-    // みなす（1行なら整数数量は完全一致が必要）。これより広げると
-    // 同日の本当の移管を吸収して黙って誤分類する。
-    if (
+    // 期待値より少ない方向に、差が入庫行数未満の場合だけ一致と
+    // みなす。期待値より多い場合は同日の本当の移管の混入を疑い
+    // 分類しない（整数分割では原則完全一致になる）。
+    // 浮動小数点誤差（例: 100株×0.2=19.999...）だけは許容する。
+    const epsilon = Math.max(1e-9, Math.abs(expected) * 1e-12);
+    // 整数比率では口座ごとの端数切り捨ては起きないため完全一致。
+    // 非整数比率だけ、不足方向に行数未満の切り捨てを許容する。
+    const shortage = expected - group.quantity;
+    const mismatch =
       prior <= 0 ||
-      Math.abs(group.quantity - expected) >= group.indexes.length
-    ) {
+      shortage < -epsilon ||
+      (Number.isInteger(event.ratio)
+        ? Math.abs(shortage) > epsilon
+        : shortage >= group.indexes.length - epsilon);
+    if (mismatch) {
       warnings.push({
         code: group.code,
         settlementDate: group.settlementDate,
@@ -211,22 +319,9 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
     }
   }
 
-  // 確認済み移管は1件につき1行だけ消費する。同条件の入庫が
-  // 複数あれば件数ぶんの確認が要る（内容キー＋件数維持と同じ契約）。
-  const confirmedRemaining = confirmed.map((entry) => ({ ...entry }));
-  const isConfirmed = (trade) => {
-    const index = confirmedRemaining.findIndex(
-      (candidate) =>
-        candidate.code === trade.code &&
-        candidate.date === trade.date &&
-        candidate.quantity === trade.quantity,
-    );
-    if (index === -1) return false;
-    confirmedRemaining.splice(index, 1);
-    return true;
-  };
   const unclassifiedTransferIns = result.filter(
-    (trade) => trade.kind === 'transfer_in' && !isConfirmed(trade),
+    (trade, index) =>
+      trade.kind === 'transfer_in' && !confirmedIndexes.has(index),
   );
   return { trades: result, warnings, unclassifiedTransferIns };
 }
