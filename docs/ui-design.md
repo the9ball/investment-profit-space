@@ -1,6 +1,6 @@
 # UI設計書（PoCスペース再現用）
 
-株式・投資信託の利益可視化PoCスペースの画面を、第三者が同じ形で再現できる粒度で記述します。計算定義は [design.md](design.md) と `src/profit.js`、検索ロジックは `src/fuzzy.js`、表示ロジック（フィルタ・ソート）は `src/view.js` が正本です。実データは含みません。例示の数値はすべてダミーです。
+株式・投資信託の利益可視化PoCスペースの画面を、第三者が同じ形で再現できる粒度で記述します。計算定義は [design.md](design.md) と `src/profit.js`、検索ロジックは `src/fuzzy.js`、表示ロジック（フィルタ・ソート・明細絞り込み・予測切り替え）は `src/view.js` が正本です。実データは含みません。例示の数値はすべてダミーです。
 
 ## 全体方針
 
@@ -13,8 +13,8 @@
 ## 画面構成（セクション順序）
 
 1. タイトルと注記（概算である旨、ダミーデータ表示中である旨。長い注記は短いバッジ・要約を残し、詳細は「?」ツールチップへ移す。ホバー／タップ／フォーカスで開閉する）
-2. 期間切り替え（年ごと／全期間累計）と年選択、種別フィルタ（すべて／株式／投信）
-3. 利益表（銘柄別行＋合計行、カラムソート付き）
+2. 期間切り替え（年ごと／全期間累計）と年選択、種別フィルタ（すべて／株式／投信）、配当の実績のみ／予想込み切り替え
+3. 利益表（銘柄別行＋合計行、カラムソート付き）と向こう12か月の配当予測枠
 4. 詳細タブ（銘柄と数値の入力／配当・分配金明細／CSV取り込み／履歴・集計）。利益表はタブ外で常時表示する
    - 銘柄フォーム（追加・編集）
    - 年次データ一覧と年次データフォーム
@@ -58,10 +58,11 @@
 - 現在価格は前日終値程度の精度でよく、リアルタイム取得はしない。価格日付を必ず併記し、いつの価格か分かるようにする。
 - 未入力の項目はその部分だけ省いて表示する（例: 基準価額未入力なら数量と平均取得価額だけ）。全部未入力なら価格行自体を出さない。
 
-## 種別フィルタ・ソート
+## 種別フィルタ・ソート・予測切り替え
 
-- 種別フィルタ（すべて／株式／投信）で絞り込むと、合計・取得利回り・部分集計は絞り込み後の銘柄だけで再計算し、件数と絞り込み中である旨を表示する。年ごと／累計と組み合わせて動く。
+- 種別フィルタ（すべて／株式／投信）で絞り込むと、合計・取得利回り・部分集計・推定件数・配当予測枠は絞り込み後の銘柄だけで再計算し、件数と絞り込み中である旨を表示する。年ごと／累計、実績のみ／予想込みと組み合わせて動く。
 - カラムソートは銘柄名・配当・分配金・売却損益・合計・取得利回りで、見出しタップで昇順・降順を切り替え矢印で状態を示す。N/A行と合計行は常に末尾固定、同値は銘柄名順。累計表示では利回り列がないため利回りソートも出さない。
+- 配当は「実績のみ／予想込み」切り替え（既定は実績のみ）で、配当列・合計・取得利回り・累計が連動する。予測明細には「予測」バッジと前年実績ベースの出典を示し、実績投入時は同銘柄・同基準月の予測が自動置換される。別枠で「向こう12か月の配当予測」合計・件数を表示する。
 - 列名「売却損益」の定義（価格変動＋実現損益で配当・分配金を含まない残差）は見出しと合計内訳の「?」ツールチップに明記する。
 
 ## 銘柄詳細セクション
@@ -168,11 +169,11 @@
 
 ### annual_records（年次データ）
 
-`id`、`holding_id`、`year`、`held`、`begin_value`、`end_value`（null可）、`purchases`（再投資・入庫を除く）、`sales`、`reinvested_amount`（再投資取引の別集計。配当側の `reinvested_dividends` と同じ再投資を指すため、年間利益の式で両方を差し引かない）、`transfer_in_amount`（入庫の金額が分かる分の別集計）、`transfer_in_unknown_count`（金額不明の入庫件数。1件以上ある年は年間利益を概算か N/A とする）、`ordinary_dividends`、`special_dividends`、`reinvested_dividends`、`acquisition_cost`（null可）、`source`、`external_id`、作成・更新日時。銘柄×年で一意とする。
+`id`、`holding_id`、`year`、`held`、`begin_value`、`end_value`（null可）、`purchases`（再投資・入庫を除く）、`sales`、`reinvested_amount`（再投資取引の別集計。配当側の `reinvested_dividends` と同じ再投資を指すため、年間利益の式で両方を差し引かない）、`transfer_in_amount`（入庫の金額が分かる分の別集計）、`transfer_in_unknown_count`（金額不明の入庫件数。1件以上ある年は年間利益を概算か N/A とする）、`ordinary_dividends`、`special_dividends`、`reinvested_dividends`、`acquisition_cost`（null可）、`estimated`（推定フラグ）、`source`（出典）、`external_id`、作成・更新日時。銘柄×年で一意とする。推定年次データの一括投入（`importEstimatedAnnualRecords`）は手入力レコードを上書きせず、既存の推定レコードだけを更新し、追加・更新・対象外の件数を返す。
 
 ### dividend_payments（配当明細）
 
-`id`、`holding_id`、`payment_date`、`kind`（ordinary/special）、`eligible_quantity`（null可）、`amount_per_unit`（null可）、`amount`、`reinvested_amount`、`note`、`source`、`external_id`、作成・更新日時。
+`id`、`holding_id`、`payment_date`、`kind`（ordinary/special）、`eligible_quantity`（null可）、`amount_per_unit`（null可）、`amount`、`reinvested_amount`、`note`、`estimated`、`forecast`、`record_date`（基準日）、`source`、`external_id`、作成・更新日時。
 
 `source` / `external_id` は将来の取り込み（重複判定は内容キー＋件数維持）用に予約し、手入力では `source='manual'`、`external_id` は空とする。
 
