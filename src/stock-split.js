@@ -28,8 +28,11 @@
  * 分割直前数量へ二重に数えない。切り捨ては initialQuantities に
  * 存在する銘柄だけに適用し、載っていない銘柄は明細が完全な履歴
  * である前提で全明細を数える。スナップショットは分割反映前の
- * 数量でなければならない。分割入庫の約定日以降の起点では約定基準
- * で分割反映後の数量を持つため、分類せず警告に残す。
+ * 数量でなければならない。効力発生日以降の起点では、CSV入庫行の
+ * 約定日がまだ来ていなくても分割反映後の数量を持つ。また分割
+ * 入庫の約定日以降の起点では、効力発生日前でも約定基準で分割
+ * 反映後の数量を持つ。どちらも分類せず警告に残す。つまり起点日
+ * は効力発生日と入庫約定日のうち早い方より前でなければならない。
  *
  * 分類された stock_split は数量だけを増やし、購入額・取得原価総額
  * には加えない。平均取得価格は分割比率に応じて下がる。
@@ -129,7 +132,8 @@ function normalizeConfirmedTransfer(transfer, index) {
  *   明細に現れない開始保有を分割直前数量へ含めるために明示する。
  *   明示がなく明細も不足する場合は数量不一致で未分類に残る。
  *   渡す場合は options.asOfDate が必須で、数量は分割反映前の
- *   ものとする
+ *   ものとする。asOfDate が効力発生日以降、または分割入庫の
+ *   約定日以降の場合は分割反映後とみなし、分類せず警告に残す
  * @param {string} [options.asOfDate]
  *   initialQuantities の起点日（YYYY-MM-DD）。起点日までの約定は
  *   initialQuantities に反映済みとして扱い、起点日以前に約定した
@@ -321,14 +325,19 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
       });
       continue;
     }
+    const snapshotCutoff =
+      event.effectiveDate < firstDate ? event.effectiveDate : firstDate;
     if (
       asOfDate !== null &&
       Object.hasOwn(initialQuantities, group.code) &&
-      asOfDate >= firstDate
+      asOfDate >= snapshotCutoff
     ) {
-      // 分割入庫の約定日以降のスナップショットは約定基準で分割
-      // 反映後の数量を持つため、分割直前数量として使うと分割が
-      // 再適用される。分類せず警告に残す（fail-closed）。
+      // 効力発生日以降のスナップショットは、CSV入庫行の約定日が
+      // まだ来ていなくても分割反映後の数量を持つ。分割入庫の
+      // 約定日以降のスナップショットも、効力発生日前でも約定基準で
+      // 分割反映後の数量を持つ。どちらも分割直前数量として使うと
+      // 分割が再適用され、本当の移管まで吸収し得るため、分類せず
+      // 警告に残す（fail-closed）。
       warnings.push({
         code: group.code,
         settlementDate: group.settlementDate,

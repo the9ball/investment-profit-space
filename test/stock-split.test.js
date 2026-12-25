@@ -3,7 +3,10 @@ import test from 'node:test';
 
 import { classifyStockSplitTransfers } from '../src/stock-split.js';
 import { diffTrades, summarizeTrades } from '../src/trade-csv.js';
-import { estimateDividendPayments } from '../src/dividend-estimate.js';
+import {
+  createHoldingTimeline,
+  estimateDividendPayments,
+} from '../src/dividend-estimate.js';
 
 const buy = (overrides = {}) => ({
   broker: 'rakuten',
@@ -657,5 +660,110 @@ test('分割入庫の約定日以降のスナップショットでは分類し�
       ),
       true,
     );
+  }
+});
+
+test('効力発生日以降・入庫約定日前のスナップショットでは分類しない', () => {
+  // 効力発生日2026-04-04、CSV入庫行の約定日・受渡日2026-04-06。
+  // スナップショット2026-04-05は既に分割後300株（3分割、分割前
+  // 100株、分割増加200株）を持つ。分割分200株と未確認移管400株の
+  // 合計600株は誤った期待値（300×2）と一致するが、効力発生日
+  // 以降の起点では分類せず警告付き未分類に残す。
+  const { trades: classified, warnings, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [
+        splitTransfer({
+          date: '2026-04-06',
+          settlementDate: '2026-04-06',
+          quantity: 200,
+          amount: null,
+        }),
+        splitTransfer({
+          date: '2026-04-06',
+          settlementDate: '2026-04-06',
+          quantity: 400,
+          amount: 400000,
+        }),
+      ],
+      [
+        {
+          code: '1111',
+          effectiveDate: '2026-04-04',
+          settlementDate: '2026-04-06',
+          ratio: 3,
+          source: 'dummy-disclosure',
+        },
+      ],
+      { initialQuantities: { 1111: 300 }, asOfDate: '2026-04-05' },
+    );
+  assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+  assert.equal(unclassifiedTransferIns.length, 2);
+  assert.equal(
+    warnings.some(
+      (w) => w.reason === 'initial snapshot is not before split transfer',
+    ),
+    true,
+  );
+});
+
+test('効力発生日以降・約定日前のスナップショットでは分割を再適用しない', () => {
+  // 効力発生日2026-04-04、分割行の約定日・受渡日2026-04-06。
+  // スナップショット2026-04-05は分割反映後の300株・平均取得
+  // 1000円を持つ前提で、分割増加200株を再適用して500株にしない。
+  const snapshot = {
+    asOfDate: '2026-04-05',
+    positions: [
+      {
+        assetType: 'stock',
+        code: '1111',
+        name: 'ダミー',
+        quantity: 300,
+        averagePrice: 1000,
+      },
+    ],
+  };
+  const trades = [
+    {
+      ...splitTransfer({
+        date: '2026-04-06',
+        settlementDate: '2026-04-06',
+        quantity: 200,
+        amount: null,
+      }),
+      kind: 'stock_split',
+      splitEffectiveDate: '2026-04-04',
+    },
+  ];
+  const { payments, timeline } = estimateDividendPayments({
+    snapshot,
+    trades,
+    events: [
+      {
+        assetType: 'stock',
+        code: '1111',
+        name: 'ダミー',
+        recordDate: '2026-09-30',
+        paymentDate: '2026-12-10',
+        amountPerUnit: 30,
+        source: 'dummy',
+      },
+    ],
+  });
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].eligibleQuantity, 300);
+  assert.equal(payments[0].amount, 9000);
+  assert.equal(payments[0].averageAcquisitionPrice, 1000);
+  for (const holdingTimeline of [
+    timeline,
+    createHoldingTimeline({ snapshot, trades }),
+  ]) {
+    const state = holdingTimeline.stateAt('2026-12-31', {
+      assetType: 'stock',
+      code: '1111',
+      name: 'ダミー',
+    });
+    assert.equal(state.quantity, 300);
+    assert.equal(state.averagePrice, 1000);
+    assert.equal(state.acquisitionCost, 300000);
   }
 });
