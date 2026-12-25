@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Build a backup export from a saved getstate JSON.
+
+Keeps raw records (holdings, annual records, dividend payments, CSV details
+and import batches) and drops derived views. Writes zip (or gzip, by output suffix) JSON to the given
+output path and prints only counts and sizes.
+"""
+import argparse
+import gzip
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+DERIVED_KEYS = {
+    "annualViews",
+    "annualViewsWithForecast",
+    "cumulativeView",
+    "cumulativeViewWithForecast",
+    "forecastSummary",
+    "years",
+    "yearsWithForecast",
+}
+COUNT_KEYS = [
+    "holdings",
+    "annualRecords",
+    "dividendPayments",
+    "csvTradeDetails",
+    "csvHoldingDetails",
+    "csvRealizedDetails",
+    "csvImportBatches",
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state", required=True, help="saved getstate JSON")
+    parser.add_argument("--out", required=True, help="output .zip or .json.gz path")
+    args = parser.parse_args()
+
+    try:
+        raw = json.loads(Path(args.state).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        print("error: cannot read state JSON", file=sys.stderr)
+        return 1
+    data = raw.get("data", raw) if isinstance(raw, dict) else None
+    if not isinstance(data, dict):
+        print("error: unexpected state shape", file=sys.stderr)
+        return 1
+    unknown = set(data) - DERIVED_KEYS - set(COUNT_KEYS)
+    if unknown:
+        print(f"error: unknown state keys: {sorted(unknown)}", file=sys.stderr)
+        return 1
+    for key in COUNT_KEYS:
+        if not isinstance(data.get(key), list):
+            print(f"error: state key {key} must be a list", file=sys.stderr)
+            return 1
+    export = {k: data[k] for k in COUNT_KEYS}
+    payload = json.dumps(export, ensure_ascii=False, separators=(",", ":")).encode()
+    out = Path(args.out)
+    if not (out.name.endswith(".zip") or out.name.endswith(".json.gz")):
+        print("error: --out must end with .zip or .json.gz", file=sys.stderr)
+        return 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.name.endswith(".zip"):
+        inner = out.name[: -len(".zip")] + ".json"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(inner, payload)
+    else:
+        with gzip.open(out, "wb") as fh:
+            fh.write(payload)
+    out.chmod(0o600)
+    counts = {k: len(export[k]) for k in COUNT_KEYS}
+    print(json.dumps({
+        "counts": counts,
+        "json_bytes": len(payload),
+        "archive_bytes": out.stat().st_size,
+    }))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

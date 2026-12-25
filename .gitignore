@@ -32,3 +32,10 @@ npm-debug.log*
 # OS / エディタ
 .DS_Store
 *.swp
+
+# backup export outputs and saved state (may contain real data)
+*.[zZ][iI][pP]
+*.[jJ][sS][oO][nN].[gG][zZ]
+*[sS][tT][aA][tT][eE]*.[jJ][sS][oO][nN]
+*[eE][xX][pP][oO][rR][tT]*.[jJ][sS][oO][nN]
+*[bB][aA][cC][kK][uU][pP]*.[jJ][sS][oO][nN]
