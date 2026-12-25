@@ -3,7 +3,10 @@ import test from 'node:test';
 
 import { classifyStockSplitTransfers } from '../src/stock-split.js';
 import { diffTrades, summarizeTrades } from '../src/trade-csv.js';
-import { estimateDividendPayments } from '../src/dividend-estimate.js';
+import {
+  createHoldingTimeline,
+  estimateDividendPayments,
+} from '../src/dividend-estimate.js';
 
 const buy = (overrides = {}) => ({
   broker: 'rakuten',
@@ -658,4 +661,223 @@ test('分割入庫の約定日以降のスナップショットでは分類し�
       true,
     );
   }
+});
+
+test('効力発生日以降・入庫約定日前のスナップショットでは分類しない', () => {
+  // 効力発生日2026-04-04、CSV入庫行の約定日・受渡日2026-04-06。
+  // スナップショット2026-04-05は既に分割後300株（3分割、分割前
+  // 100株、分割増加200株）を持つ。分割分200株と未確認移管400株の
+  // 合計600株は誤った期待値（300×2）と一致するが、効力発生日
+  // 以降の起点では分類せず警告付き未分類に残す。
+  const { trades: classified, warnings, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [
+        splitTransfer({
+          date: '2026-04-06',
+          settlementDate: '2026-04-06',
+          quantity: 200,
+          amount: null,
+        }),
+        splitTransfer({
+          date: '2026-04-06',
+          settlementDate: '2026-04-06',
+          quantity: 400,
+          amount: 400000,
+        }),
+      ],
+      [
+        {
+          code: '1111',
+          effectiveDate: '2026-04-04',
+          settlementDate: '2026-04-06',
+          ratio: 3,
+          source: 'dummy-disclosure',
+        },
+      ],
+      { initialQuantities: { 1111: 300 }, asOfDate: '2026-04-05' },
+    );
+  assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+  assert.equal(unclassifiedTransferIns.length, 2);
+  assert.equal(
+    warnings.some(
+      (w) => w.reason === 'initial snapshot is not before split transfer',
+    ),
+    true,
+  );
+});
+
+test('効力発生日以降・約定日前のスナップショットでは分割を再適用しない', () => {
+  // 効力発生日2026-04-04、分割行の約定日・受渡日2026-04-06。
+  // スナップショット2026-04-05は分割反映後の300株・平均取得
+  // 1000円を持つ前提で、分割増加200株を再適用して500株にしない。
+  const snapshot = {
+    asOfDate: '2026-04-05',
+    positions: [
+      {
+        assetType: 'stock',
+        code: '1111',
+        name: 'ダミー',
+        quantity: 300,
+        averagePrice: 1000,
+      },
+    ],
+  };
+  const trades = [
+    {
+      ...splitTransfer({
+        date: '2026-04-06',
+        settlementDate: '2026-04-06',
+        quantity: 200,
+        amount: null,
+      }),
+      kind: 'stock_split',
+      splitEffectiveDate: '2026-04-04',
+    },
+  ];
+  const { payments, timeline } = estimateDividendPayments({
+    snapshot,
+    trades,
+    events: [
+      {
+        assetType: 'stock',
+        code: '1111',
+        name: 'ダミー',
+        recordDate: '2026-09-30',
+        paymentDate: '2026-12-10',
+        amountPerUnit: 30,
+        source: 'dummy',
+      },
+    ],
+  });
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].eligibleQuantity, 300);
+  assert.equal(payments[0].amount, 9000);
+  assert.equal(payments[0].averageAcquisitionPrice, 1000);
+  for (const holdingTimeline of [
+    timeline,
+    createHoldingTimeline({ snapshot, trades }),
+  ]) {
+    const state = holdingTimeline.stateAt('2026-12-31', {
+      assetType: 'stock',
+      code: '1111',
+      name: 'ダミー',
+    });
+    assert.equal(state.quantity, 300);
+    assert.equal(state.averagePrice, 1000);
+    assert.equal(state.acquisitionCost, 300000);
+  }
+});
+
+test('開始保有に反映済みの保存済み分割を後続分割の直前数量へ再加算しない', () => {
+  // 4/4効力発生の3分割（増加200株）は保存済みで、4/5スナップ
+  // ショット300株に反映済み（分割行の約定日は4/6）。後続の
+  // 2026-10-01の2分割では分割直前は300株・期待増加300株であり、
+  // 保存済み分割を再加算した500株・期待500株で判定して同日の
+  // 真の未確認移管200株まで吸収してはならない。
+  const savedSplit = {
+    ...splitTransfer({
+      date: '2026-04-06',
+      settlementDate: '2026-04-06',
+      quantity: 200,
+      amount: null,
+    }),
+    kind: 'stock_split',
+    splitRatio: 3,
+    splitEffectiveDate: '2026-04-04',
+  };
+  const laterSplit = splitTransfer({
+    date: '2026-10-01',
+    settlementDate: '2026-10-01',
+    quantity: 300,
+    unitPrice: 500,
+    amount: null,
+  });
+  const laterEvent = {
+    code: '1111',
+    effectiveDate: '2026-10-01',
+    settlementDate: '2026-10-01',
+    ratio: 2,
+    source: 'dummy-disclosure',
+  };
+  const options = {
+    initialQuantities: { 1111: 300 },
+    asOfDate: '2026-04-05',
+  };
+  const withTransfer = classifyStockSplitTransfers(
+    [
+      savedSplit,
+      laterSplit,
+      splitTransfer({
+        date: '2026-10-01',
+        settlementDate: '2026-10-01',
+        quantity: 200,
+        unitPrice: 1000,
+        amount: 200000,
+      }),
+    ],
+    [laterEvent],
+    options,
+  );
+  assert.equal(withTransfer.trades[1].kind, 'transfer_in');
+  assert.equal(withTransfer.trades[2].kind, 'transfer_in');
+  assert.equal(withTransfer.unclassifiedTransferIns.length, 2);
+  assert.equal(withTransfer.warnings.length, 1);
+  assert.equal(withTransfer.warnings[0].reason, 'split quantity mismatch');
+  assert.equal(withTransfer.warnings[0].priorQuantity, 300);
+  assert.equal(withTransfer.warnings[0].expectedQuantity, 300);
+  assert.equal(withTransfer.warnings[0].transferQuantity, 500);
+
+  // 移管がなく後続分割の増加300株だけなら通常どおり分類される。
+  const withoutTransfer = classifyStockSplitTransfers(
+    [savedSplit, laterSplit],
+    [laterEvent],
+    options,
+  );
+  assert.equal(withoutTransfer.trades[1].kind, 'stock_split');
+  assert.deepEqual(withoutTransfer.warnings, []);
+  assert.deepEqual(withoutTransfer.unclassifiedTransferIns, []);
+});
+
+test('開始保有を明示していない銘柄では保存済み分割を直前数量に数える', () => {
+  // 明示がない銘柄は明細が完全な履歴である前提のため、起点日
+  // 以前の買付100株と保存済み分割200株を数えて分割直前300株と
+  // し、後続2分割の増加300株を分類する。反映済みとして切り
+  // 捨てると直前数量が小さくなり分類できなくなる。
+  const { trades: classified, warnings, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [
+        buy(),
+        {
+          ...splitTransfer({
+            date: '2026-04-06',
+            settlementDate: '2026-04-06',
+            quantity: 200,
+            amount: null,
+          }),
+          kind: 'stock_split',
+          splitRatio: 3,
+          splitEffectiveDate: '2026-04-04',
+        },
+        splitTransfer({
+          date: '2026-10-01',
+          settlementDate: '2026-10-01',
+          quantity: 300,
+          unitPrice: 500,
+          amount: null,
+        }),
+      ],
+      [
+        {
+          code: '1111',
+          effectiveDate: '2026-10-01',
+          settlementDate: '2026-10-01',
+          ratio: 2,
+          source: 'dummy-disclosure',
+        },
+      ],
+      { initialQuantities: { 2222: 10 }, asOfDate: '2026-04-05' },
+    );
+  assert.equal(classified[2].kind, 'stock_split');
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(unclassifiedTransferIns, []);
 });

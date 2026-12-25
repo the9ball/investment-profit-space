@@ -14,7 +14,10 @@
  * （src/stock-split.js）。分割分は数量だけを増やし、取得原価総額は
  * 変えず、平均取得価格は比率に応じて下がる。配当対象になるのは
  * 効力発生日（受渡日）以降の基準日からであり、効力発生日より前の
- * 基準日では分割前の株数×分割前の配当単価で推定する。株式併合は
+ * 基準日では分割前の株数×分割前の配当単価で推定する。効力発生日
+ * 以降・CSV分割行の約定日前のスナップショットは、分割反映後の
+ * 数量・平均取得価格であることを前提とし、その分割行は反映済み
+ * として再適用しない。株式併合は
  * 反映できないため、併合があった銘柄はスナップショットを取り直すか
  * 数量と平均取得価格を比率に合わせて手入力で補正する必要がある。
  *
@@ -28,6 +31,7 @@
  */
 
 import { instrumentKey } from './trade-csv.js';
+import { isSplitAlreadyReflectedInSnapshot } from './stock-split.js';
 
 function requireObject(value, name) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -370,7 +374,10 @@ function applyDistribution(state, event) {
  * 数量と平均取得価格に反映済みであり、asOfDate 以前の取引は
  * 再適用しない。保有残高CSVや証券会社の保有表示は通常この形である。
  * 受渡基準（未受渡の取引を含まない）の保有を渡すと、起点をまたぐ
- * 未受渡取引の分だけ保有数量がずれる。平均取得価格は
+ * 未受渡取引の分だけ保有数量がずれる。株式分割については、効力
+ * 発生日以降のスナップショットは分割反映後の数量・平均取得価格
+ * であることを前提とし、約定日が起点より後の分割行でも効力
+ * 発生日が起点以前なら反映済みとして再適用しない。平均取得価格は
  * 株式が円/株、投資信託が円/1万口で、投信では個別元本として使う。
  * 買付で口数加重平均を更新し、売却では平均を変えない。
  *
@@ -404,7 +411,13 @@ export function createHoldingTimeline(input) {
   }
   const initial = initialStates(snapshot);
   const sortedTrades = sortTradesByDate(
-    trades.map(normalizeTrade).filter((trade) => trade.date > asOfDate),
+    trades
+      .map(normalizeTrade)
+      .filter(
+        (trade) =>
+          trade.date > asOfDate &&
+          !isSplitAlreadyReflectedInSnapshot(trade, asOfDate),
+      ),
   );
   const sortedEvents = events
     .map(normalizeEvent)
@@ -554,7 +567,11 @@ function normalizeEvent(event, index) {
  * 有効になった時点で約定日順に再適用する。この調整には当該取引が
  * trades に含まれている必要があり、含まれていない未受渡取引や相殺
  * 取引は調整できない。未受渡の買付がスナップショットの数量に含まれて
- * いない入力は契約違反としてエラーにする。各イベントの対象数量と
+ * いない入力は契約違反としてエラーにする。株式分割については、
+ * 効力発生日以降のスナップショットは分割反映後の数量・平均取得
+ * 価格であることを前提とし、約定日が asOfDate より後でも効力
+ * 発生日（なければ受渡日）が asOfDate 以前の分割行は反映済みと
+ * して再適用しない。各イベントの対象数量と
  * 平均取得価格は、逆反映後の初期状態から、そのイベントまでに有効な
  * 同じ銘柄の取引全体を約定日順に再生して求めるため、無関係な銘柄の
  * イベントを足しても結果は変わらない。ただし受渡日あり／なしの混在で
@@ -640,8 +657,12 @@ export function estimateDividendPayments(input) {
   };
   const normalizedTrades = allTrades
     .map((trade, index) => ({ trade, index }))
-    .filter(({ trade }) =>
-      trade.date > asOfDate || isAdjustmentTrade(trade));
+    .filter(
+      ({ trade }) =>
+        (trade.date > asOfDate &&
+          !isSplitAlreadyReflectedInSnapshot(trade, asOfDate)) ||
+        isAdjustmentTrade(trade),
+    );
   const normalizedEvents = events
     .map(normalizeEvent)
     .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
