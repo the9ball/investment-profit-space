@@ -259,8 +259,27 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
     const firstDate = group.indexes
       .map((index) => result[index].date)
       .sort()[0];
-    const prior = quantityBefore(group.code, firstDate);
-    const expected = prior * (event.ratio - 1);
+    // 保存済みの stock_split 行は、このイベントの期待増分を既に
+    // 満たしている分として控除する。控除しないと、分類保存後に
+    // 増分取り込みされた同日の本当の移管が期待増分を再度満たし、
+    // 分割へ吸収されて原価が消える。
+    const alreadyClassified = result.filter(
+      (trade) =>
+        trade.kind === 'stock_split' &&
+        trade.assetType === 'stock' &&
+        trade.code === event.code &&
+        (trade.splitEffectiveDate === event.effectiveDate ||
+          (trade.settlementDate ?? trade.date) === event.settlementDate),
+    );
+    const alreadyQuantity = alreadyClassified.reduce(
+      (sum, trade) => sum + trade.quantity,
+      0,
+    );
+    const alreadyBefore = alreadyClassified
+      .filter((trade) => trade.date < firstDate)
+      .reduce((sum, trade) => sum + trade.quantity, 0);
+    const prior = quantityBefore(group.code, firstDate) - alreadyBefore;
+    const expected = prior * (event.ratio - 1) - alreadyQuantity;
     // 許容誤差は端数株の現金精算で説明できる範囲だけに限る。
     // 口座（入庫行）ごとに1株未満の端数が切り捨てられる想定で、
     // 期待値より少ない方向に、差が入庫行数未満の場合だけ一致と
@@ -304,11 +323,19 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
   // 対応する入庫行がない分割イベントは、受渡日の入力ミスや
   // 入庫行が現れない証券会社の可能性があるため警告に残す。
   for (const event of events) {
-    const matched = [...groups.values()].some(
-      (group) =>
-        group.code === event.code &&
-        group.settlementDate === event.settlementDate,
-    );
+    const matched =
+      [...groups.values()].some(
+        (group) =>
+          group.code === event.code &&
+          group.settlementDate === event.settlementDate,
+      ) ||
+      result.some(
+        (trade) =>
+          trade.kind === 'stock_split' &&
+          trade.code === event.code &&
+          (trade.splitEffectiveDate === event.effectiveDate ||
+            (trade.settlementDate ?? trade.date) === event.settlementDate),
+      );
     if (!matched) {
       warnings.push({
         code: event.code,

@@ -445,3 +445,33 @@ test('確認済み移管は特定度の高いものから処理され順序に�
     assert.deepEqual(unclassifiedTransferIns, []);
   }
 });
+
+test('分類保存後の増分取り込みで本当の移管を再吸収しない', () => {
+  // 100株・2分割の入庫100株を分類保存した後、同日に別内容キーの
+  // 本当の移管100株（金額あり）が増分取り込みされても、期待増分は
+  // 保存済み分割行で満たされているため移管は未分類に残る。
+  const first = classifyStockSplitTransfers(
+    [buy(), splitTransfer({ quantity: 100, amount: null })],
+    [{ ...event, ratio: 2 }],
+  );
+  assert.equal(first.trades[1].kind, 'stock_split');
+  const second = classifyStockSplitTransfers(
+    [...first.trades, splitTransfer({ quantity: 100, amount: 150000, unitPrice: 1500 })],
+    [{ ...event, ratio: 2 }],
+  );
+  assert.equal(second.trades[1].kind, 'stock_split');
+  assert.equal(second.trades[2].kind, 'transfer_in');
+  assert.equal(second.unclassifiedTransferIns.length, 1);
+  assert.equal(
+    second.warnings.some((w) => w.reason === 'split quantity mismatch'),
+    true,
+  );
+});
+
+test('分類済み明細への再実行では未一致警告を出さない', () => {
+  const first = classifyStockSplitTransfers([buy(), splitTransfer()], [event]);
+  const second = classifyStockSplitTransfers(first.trades, [event]);
+  assert.deepEqual(second.warnings, []);
+  assert.deepEqual(second.unclassifiedTransferIns, []);
+  assert.equal(second.trades[1].kind, 'stock_split');
+});
