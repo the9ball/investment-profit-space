@@ -29,7 +29,12 @@ export function sortProfitRows(rows, key, direction = 'desc') {
     throw new TypeError("direction must be 'asc' or 'desc'");
   }
   const sign = direction === 'asc' ? 1 : -1;
-  const pinned = (row) => row.isTotal === true || (key !== 'name' && !Number.isFinite(row[key]));
+  const isNaRow = (row) =>
+    !Number.isFinite(row.dividends) ||
+    !Number.isFinite(row.priceGain) ||
+    !Number.isFinite(row.total);
+  const pinned = (row) =>
+    row.isTotal === true || isNaRow(row) || (key !== 'name' && !Number.isFinite(row[key]));
   return [...rows].sort((a, b) => {
     if (pinned(a) !== pinned(b)) return pinned(a) ? 1 : -1;
     if (pinned(a) && pinned(b)) {

@@ -32,3 +32,10 @@ test('騰落率は平均取得価格比で、不明ならnull', () => {
   assert.equal(priceChangeRate(null, 900), null);
   assert.equal(priceChangeRate(0, 900), null);
 });
+
+test('銘柄名ソートでもN/A行と合計行は末尾に固定される', () => {
+  const asc = sortProfitRows(rows, 'name', 'asc').map((r) => r.name);
+  assert.deepEqual(asc, ['ダミー株A', 'ダミー投信B', 'ダミー株C', '合計']);
+  const desc = sortProfitRows(rows, 'name', 'desc').map((r) => r.name);
+  assert.deepEqual(desc, ['ダミー投信B', 'ダミー株A', 'ダミー株C', '合計']);
+});
