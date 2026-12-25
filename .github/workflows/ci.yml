@@ -27,8 +27,9 @@ jobs:
           python-version: "3.12"
       - name: Guard against tracked data files
         run: |
-          files="$(git -c core.quotePath=false ls-files)"
-          bad="$(printf '%s\n' "$files" | grep -iE '\.(csv|tsv|xls|xlsx|png|jpe?g|gif|webp|heic|zip)$|\.json\.gz$|(^|/)\.env[^/]*$|(^|/)[^/]*(export|state|backup)[^/]*\.json$|\.local\.json$|^(exports|data)/|(^|/)(node_modules|__pycache__)/|(^|/)\.DS_Store$|\.swp$' || true)"
+          bad="$(git ls-files -ci --exclude-standard -z | tr '\0' '\n')"
+          extra="$(git ls-files -z | LC_ALL=C grep -az -iE '(^|/)\.env' | tr '\0' '\n' || true)"
+          bad="$(printf '%s\n%s\n' "$bad" "$extra" | grep -a -v '^$' | sort -u || true)"
           if [ -n "$bad" ]; then
             echo "Tracked files that must not be committed (see .gitignore):"
             echo "$bad"
