@@ -85,7 +85,7 @@ function requireObject(value, name) {
  * 損益分だけ差が出る。purchases には再投資による買付を含めないこと。
  *
  * 特別分配金は元本の払い戻しであり利益ではないため、配当列には含めない。
- * 上昇価値（priceGain）は total から配当列を引いた残差で、価格変動のほか
+ * 売却損益（priceGain）は total から配当列を引いた残差で、価格変動のほか
  * 売却損益や元本払戻しの影響も含む。
  *
  * @param {object} input
@@ -130,7 +130,7 @@ function requireObject(value, name) {
  *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
  *   であること。分母が分かる普通分配金0円の年は個別利回り0%で
  *   概算マーカー不要だが、合計利回りでは分母の根拠として概算伝播に使う。
- *   dividends は配当・分配金列、priceGain は上昇価値、total は合計、
+ *   dividends は配当・分配金列、priceGain は売却損益、total は合計、
  *   yieldOnCost は取得利回り（分母が不明・0以下の場合は、普通分配金が
  *   0円の年でも 0% ではなく null とし、表示は N/A とする。0% になるのは
  *   分母が正の値として分かる場合だけである）。
@@ -366,7 +366,7 @@ export function computeCumulative(input) {
  * @param {Array<object>} rows 銘柄行の配列
  * @param {boolean} rows[].held その期間に保有していたか
  * @param {number|null} rows[].dividends 配当・分配金（不明なら null）
- * @param {number|null} rows[].priceGain 上昇価値（不明なら null）
+ * @param {number|null} rows[].priceGain 売却損益（不明なら null）
  * @param {number|null} rows[].total 合計（不明なら null）
  * @param {number|null} [rows[].acquisitionCost=null] 取得利回りの分母
  *   （取得総額、または配当明細から按分した対象取得額。不明なら null）。
