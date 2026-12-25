@@ -505,7 +505,7 @@ function parseRakutenStock(rows) {
  * 出力の取引明細は date（約定日）、settlementDate（受渡日）、broker、
  * assetType（stock/fund）、code（投信は null）、name、normalizedName、
  * instrumentKey、side（数量の増減方向。buy/sell）、kind（buy/sell/
- * reinvest/transfer_in）、quantity、unitPrice（株式は円/株、投信は
+ * reinvest/transfer_in/stock_split）、quantity、unitPrice（株式は円/株、投信は
  * 円/1万口。入庫で不明なら null）、amount（受渡金額。入庫で不明なら
  * null）、pointsUsed（うちポイント利用）を持つ。再投資と入庫は
  * side=buy だが通常の購入額には含めない。口座区分と識別子は含めない。
@@ -542,7 +542,11 @@ export function tradeContentKey(trade) {
     trade.side,
     // kind がない既存明細は side と同じ通常売買として扱い、既存の
     // 内容キーと一致させる。再投資・入庫は通常買付と同一視しない。
-    trade.kind ?? trade.side,
+    // 株式分割（stock_split）は入庫行の分類結果であり、同じCSVを
+    // 再取り込みした生の入庫行と同一明細なので transfer_in に
+    // 正規化する（分類済み明細を保存しても再取り込みで二重計上
+    // しないため）。
+    trade.kind === 'stock_split' ? 'transfer_in' : (trade.kind ?? trade.side),
     trade.quantity,
     trade.unitPrice,
     trade.amount,
@@ -555,7 +559,9 @@ export function tradeContentKey(trade) {
  *
  * purchases は通常買付（積立を含む）だけ、sales は売却だけを数える。
  * 再投資は reinvested、入庫は transferInAmount に分けて集計し、
- * どちらも purchases に含めない。入庫は外部からの資産流入であり、
+ * どちらも purchases に含めない。株式分割（kind=stock_split。
+ * src/stock-split.js の明示分類で付く）は数量だけが増え購入額・
+ * 取得原価に加えないため、件数と数量だけを数える。入庫は外部からの資産流入であり、
  * 年間利益の恒等式では購入と同様に差し引く対象になるため、金額が
  * 分かる分は transferInAmount を購入額へ加えて使う。金額不明の入庫は
  * transferInUnknownCount に数え、その年の年間利益は概算か N/A とする。
@@ -565,7 +571,8 @@ export function tradeContentKey(trade) {
  * @returns {{purchases: number, sales: number, reinvested: number,
  *   transferInAmount: number, transferInUnknownCount: number,
  *   purchaseCount: number, saleCount: number, reinvestCount: number,
- *   transferInCount: number}}
+ *   transferInCount: number, stockSplitCount: number,
+ *   stockSplitQuantity: number}}
  */
 export function summarizeTrades(trades, year = null) {
   if (!Array.isArray(trades)) {
@@ -584,6 +591,8 @@ export function summarizeTrades(trades, year = null) {
     saleCount: 0,
     reinvestCount: 0,
     transferInCount: 0,
+    stockSplitCount: 0,
+    stockSplitQuantity: 0,
   };
   for (const [index, trade] of trades.entries()) {
     if (year !== null && Number(String(trade.date).slice(0, 4)) !== year) {
@@ -595,12 +604,13 @@ export function summarizeTrades(trades, year = null) {
       sell: 'sell',
       reinvest: 'buy',
       transfer_in: 'buy',
+      stock_split: 'buy',
     }[kind];
     if (kindSide === undefined || kindSide !== trade.side) {
       throw new TypeError(`trades[${index}].kind is inconsistent with side`);
     }
     const amount = trade.amount ?? null;
-    if (kind !== 'transfer_in' &&
+    if (kind !== 'transfer_in' && kind !== 'stock_split' &&
         (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0)) {
       throw new TypeError(`trades[${index}].amount must be a non-negative number`);
     }
@@ -620,6 +630,10 @@ export function summarizeTrades(trades, year = null) {
       case 'reinvest':
         summary.reinvested += amount;
         summary.reinvestCount += 1;
+        break;
+      case 'stock_split':
+        summary.stockSplitCount += 1;
+        summary.stockSplitQuantity += trade.quantity;
         break;
       case 'transfer_in':
         summary.transferInCount += 1;
