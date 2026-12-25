@@ -158,13 +158,21 @@ function initialStates(snapshot) {
     if (existing) {
       // 同じ銘柄が複数行あっても合算する（口座区分を扱わないため）。
       const totalQuantity = existing.quantity + normalized.quantity;
+      // 数量0の行は加重平均に寄与しないため、その平均取得価格が
+      // 不明でも数量がある行の個別元本を不明にしない。
       existing.averagePrice =
-        existing.averagePrice === null || normalized.averagePrice === null
+        totalQuantity === 0
           ? null
-          : totalQuantity === 0
-            ? null
-            : (existing.quantity * existing.averagePrice +
-                normalized.quantity * normalized.averagePrice) / totalQuantity;
+          : existing.quantity === 0
+            ? normalized.averagePrice
+            : normalized.quantity === 0
+              ? existing.averagePrice
+              : existing.averagePrice === null ||
+                  normalized.averagePrice === null
+                ? null
+                : (existing.quantity * existing.averagePrice +
+                    normalized.quantity * normalized.averagePrice) /
+                  totalQuantity;
       existing.quantity = totalQuantity;
     } else {
       states.set(normalized.instrumentKey, normalized);

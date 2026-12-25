@@ -16,7 +16,9 @@
  * 約定基準（asOfDate までの約定を未受渡分も含めて反映した保有。
  * 受渡日省略時は約定日の翌日を受渡日とみなす）として扱う。
  * 口座区分（特定口座、NISA口座など）は読み捨て、同じ銘柄は
- * 合算する。識別子は出力しない。
+ * 合算する。識別子は出力しない。外貨建ての投資信託は対象外とし、
+ * 通貨が円以外、または為替レートか外貨の金額に0でない値がある
+ * 保有行は、円建てとして取り込まず警告に回す。
  */
 
 import { instrumentKey, normalizeInstrumentName } from './trade-csv.js';
@@ -165,13 +167,19 @@ function mergePositions(positions) {
       continue;
     }
     const totalQuantity = existing.quantity + position.quantity;
+    // 数量0の行は加重平均に寄与しないため、その取得価額が不明でも
+    // 数量がある行の取得価額を不明にしない。
     existing.averagePrice =
-      existing.averagePrice === null || position.averagePrice === null
+      totalQuantity === 0
         ? null
-        : totalQuantity === 0
-          ? null
-          : (existing.quantity * existing.averagePrice +
-              position.quantity * position.averagePrice) / totalQuantity;
+        : existing.quantity === 0
+          ? position.averagePrice
+          : position.quantity === 0
+            ? existing.averagePrice
+            : existing.averagePrice === null || position.averagePrice === null
+              ? null
+              : (existing.quantity * existing.averagePrice +
+                  position.quantity * position.averagePrice) / totalQuantity;
     existing.quantity = totalQuantity;
     if (existing.currentPrice === null) {
       existing.currentPrice = position.currentPrice;
@@ -191,6 +199,54 @@ function columnIndex(row, names) {
   return row.findIndex((cell) => names.includes(cell.trim()));
 }
 
+function foreignColumns(cells) {
+  return {
+    currency: columnIndex(cells, ['通貨単位', '通貨', '決済通貨']),
+    exchangeRate: columnIndex(cells, [
+      '参考為替レート',
+      '為替レート',
+      '為替レート［円］',
+      '為替レート[円]',
+    ]),
+    foreignValue: columnIndex(cells, [
+      '時価評価額[外貨]',
+      '時価評価額［外貨］',
+      '評価額[外貨]',
+      '評価額［外貨］',
+    ]),
+  };
+}
+
+function foreignHoldingReason(cells, columns) {
+  if (!columns) {
+    return null;
+  }
+  const currency = columns.currency >= 0
+    ? (cells[columns.currency] ?? '').trim()
+    : '';
+  const foreignCurrency =
+    currency !== '' && currency !== '-' && currency !== '--' &&
+    currency !== '円';
+  const exchangeRate = columns.exchangeRate >= 0
+    ? parseNumber(cells[columns.exchangeRate], 'exchangeRate')
+    : null;
+  const foreignValue = columns.foreignValue >= 0
+    ? parseNumber(cells[columns.foreignValue], 'foreignValue')
+    : null;
+  // 0は「値なし」として扱う。通常の円建て行が0で出力されても
+  // 外貨建てと誤認しないためである。
+  const hasForeignAmount =
+    (exchangeRate !== null && exchangeRate !== 0) ||
+    (foreignValue !== null && foreignValue !== 0);
+  if (!foreignCurrency && !hasForeignAmount) {
+    return null;
+  }
+  return foreignCurrency
+    ? `unsupported currency: ${currency}`
+    : 'foreign-currency fund: exchange rate or ' +
+      'foreign-currency amount present';
+}
+
 function parseSbiHoldings(rows) {
   const positions = [];
   const warnings = [];
@@ -207,6 +263,7 @@ function parseSbiHoldings(rows) {
         quantity: columnIndex(cells, ['保有株数']),
         averagePrice: columnIndex(cells, ['取得単価']),
         currentPrice: columnIndex(cells, ['現在値']),
+        foreign: foreignColumns(cells),
       };
       continue;
     }
@@ -218,6 +275,7 @@ function parseSbiHoldings(rows) {
         quantity: columnIndex(cells, ['保有口数']),
         averagePrice: columnIndex(cells, ['取得単価']),
         currentPrice: columnIndex(cells, ['基準価額']),
+        foreign: foreignColumns(cells),
       };
       continue;
     }
@@ -242,6 +300,11 @@ function parseSbiHoldings(rows) {
           ? 'negative quantity'
           : 'unreadable quantity',
       });
+      continue;
+    }
+    const foreignReason = foreignHoldingReason(cells, columns.foreign);
+    if (foreignReason !== null) {
+      warnings.push({ line, reason: foreignReason });
       continue;
     }
     const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');
@@ -279,6 +342,7 @@ function parseRakutenStockHoldings(rows) {
         quantity: columnIndex(cells, ['保有数量［株］']),
         averagePrice: columnIndex(cells, ['平均取得価額［円］']),
         currentPrice: columnIndex(cells, ['現在値［円］']),
+        foreign: foreignColumns(cells),
       };
       continue;
     }
@@ -301,6 +365,11 @@ function parseRakutenStockHoldings(rows) {
           ? 'negative quantity'
           : 'unreadable quantity',
       });
+      continue;
+    }
+    const foreignReason = foreignHoldingReason(cells, columns.foreign);
+    if (foreignReason !== null) {
+      warnings.push({ line, reason: foreignReason });
       continue;
     }
     const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');
@@ -338,6 +407,7 @@ function parseRakutenFundHoldings(rows) {
     quantity: columnIndex(header, ['保有数量[口]']),
     averagePrice: columnIndex(header, ['平均取得価額[円]']),
     currentPrice: columnIndex(header, ['基準価額[円]']),
+    foreign: foreignColumns(header),
   };
   const positions = [];
   const warnings = [];
@@ -356,6 +426,11 @@ function parseRakutenFundHoldings(rows) {
           ? 'negative quantity'
           : 'unreadable quantity',
       });
+      continue;
+    }
+    const foreignReason = foreignHoldingReason(cells, columns.foreign);
+    if (foreignReason !== null) {
+      warnings.push({ line, reason: foreignReason });
       continue;
     }
     const averagePrice = parseNumber(cells[columns.averagePrice], 'averagePrice');

@@ -1239,3 +1239,47 @@ test('無関係な銘柄のイベントを足しても推定全体が例外で�
     ['no holding', 'no holding'],
   );
 });
+
+test('数量0で平均取得価格が不明な行は同じ銘柄の個別元本を不明にしない', () => {
+  const zero = {
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+    quantity: 0,
+    averagePrice: null,
+  };
+  const held = {
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+    quantity: 10000,
+    averagePrice: 10000,
+  };
+  const events = [{
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+    settlementDate: '2021-03-15',
+    paymentDate: '2021-03-22',
+    amountPerUnit: 1000,
+    navAfterDistribution: 9000,
+    source: 'dummy-public',
+  }];
+  const fund = { assetType: 'fund', code: null, name: 'ダミー投信Ｂ' };
+  for (const positions of [[zero, held], [held, zero]]) {
+    const estimated = estimateDividendPayments({
+      snapshot: { asOfDate: '2020-12-31', positions },
+      trades: [],
+      events,
+    });
+    assert.deepEqual(
+      estimated.payments.map((payment) => [payment.kind, payment.amount]),
+      [['special', 1000]],
+    );
+    assert.equal(estimated.payments[0].splitUnknown, false);
+    assert.equal(
+      estimated.timeline.stateAt('2021-03-31', fund).acquisitionCost,
+      9000,
+    );
+  }
+});

@@ -251,3 +251,47 @@ test('数量が数値でない行と負の価格は警告に回す', () => {
   );
   assert.equal(result.warnings.length, 2);
 });
+
+test('楽天投信保有形式: 外貨建ての行は警告に回し、円建て行を残す', () => {
+  const header =
+    '投資信託種別,口座区分,ファンド,分配金コース,保有数量[口],(内訳　通常数量[口]),(内訳　積立数量[口]),平均取得価額[円],取得総額[円],基準価額[円],基準価額(前日比)[円],基準価額(前月比)[円],時価評価額[円],評価損益[円],評価損益[％],トータルリターン[円],通貨単位,未収分配金,参考為替レート,時価評価額[外貨],合計額[円]';
+  const row = (name, currency, rate, foreignValue) =>
+    `"投資信託","特定","${name}","再投資型","10,000","10,000","0","10,000.00","10,000","11,000","50","200","11,000","1,000","10.00","1,000","${currency}","-","${rate}","${foreignValue}","-"`;
+  const csv = [
+    header,
+    row('ダミー投信Ｂ', '-', '-', '-'),
+    row('ダミー外貨投信Ａ', 'USドル', '-', '-'),
+    row('ダミー外貨投信Ｂ', '-', '150', '-'),
+    row('ダミー外貨投信Ｃ', '円', '-', '100'),
+    row('ダミー投信Ｃ', '円', '0', '0'),
+  ].join('\r\n');
+  const result = parseHoldingCsv(csv, { asOfDate: '2020-12-31' });
+  assert.deepEqual(
+    result.snapshot.positions.map((p) => p.name),
+    ['ダミー投信Ｂ', 'ダミー投信Ｃ'],
+  );
+  assert.deepEqual(
+    result.warnings.map((w) => w.line),
+    [3, 4, 5],
+  );
+  assert.match(result.warnings[0].reason, /unsupported currency: USドル/);
+  assert.match(result.warnings[1].reason, /foreign-currency/);
+  assert.match(result.warnings[2].reason, /foreign-currency/);
+});
+
+test('数量0で取得価額が不明な行は同じ銘柄の取得価額を不明にしない', () => {
+  const header =
+    '投資信託種別,口座区分,ファンド,分配金コース,保有数量[口],平均取得価額[円],基準価額[円]';
+  const zeroRow =
+    '"投資信託","特定","ダミー投信Ｂ","再投資型","0","-","9,000"';
+  const heldRow =
+    '"投資信託","NISAつみたて投資枠","ダミー投信Ｂ","再投資型","10,000","10,000.00","9,000"';
+  for (const rows of [[zeroRow, heldRow], [heldRow, zeroRow]]) {
+    const result = parseHoldingCsv([header, ...rows].join('\r\n'), {
+      asOfDate: '2020-12-31',
+    });
+    assert.equal(result.snapshot.positions.length, 1);
+    assert.equal(result.snapshot.positions[0].quantity, 10000);
+    assert.equal(result.snapshot.positions[0].averagePrice, 10000);
+  }
+});
