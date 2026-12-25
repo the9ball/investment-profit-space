@@ -8,6 +8,7 @@ output path and prints only counts and sizes.
 import argparse
 import gzip
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -49,7 +50,7 @@ def main() -> int:
         return 1
     unknown = set(data) - DERIVED_KEYS - set(COUNT_KEYS)
     if unknown:
-        print(f"error: unknown state keys: {sorted(unknown)}", file=sys.stderr)
+        print("error: unknown state keys", file=sys.stderr)
         return 1
     for key in COUNT_KEYS:
         if not isinstance(data.get(key), list):
@@ -62,14 +63,24 @@ def main() -> int:
         print("error: --out must end with .zip or .json.gz", file=sys.stderr)
         return 1
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.name.endswith(".zip"):
-        inner = out.name[: -len(".zip")] + ".json"
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(inner, payload)
-    else:
-        with gzip.open(out, "wb") as fh:
-            fh.write(payload)
-    out.chmod(0o600)
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        print("error: output already exists", file=sys.stderr)
+        return 1
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            if out.name.endswith(".zip"):
+                inner = out.name[: -len(".zip")] + ".json"
+                with zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(inner, payload)
+            else:
+                with gzip.GzipFile(fileobj=fh, mode="wb") as gz:
+                    gz.write(payload)
+    except Exception:
+        out.unlink(missing_ok=True)
+        print("error: failed to write export", file=sys.stderr)
+        return 1
     counts = {k: len(export[k]) for k in COUNT_KEYS}
     print(json.dumps({
         "counts": counts,
