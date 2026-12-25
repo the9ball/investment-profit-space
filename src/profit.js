@@ -46,6 +46,25 @@ function requireNonNegative(value, name) {
  * @returns {object} 検証済みのオブジェクト
  * @throws {TypeError} null、配列、またはオブジェクトでない場合
  */
+/**
+ * 上限を浮動小数点誤差の範囲だけ超えた値を上限へ補正する。
+ *
+ * 按分計算（例: 全額再投資を普通／特別へ比例配分）では、数学的には
+ * 上限以内でも端数でわずかに超えることがある。その範囲だけを
+ * 補正し、本当に超過する入力はそのまま返して呼び出し側で弾く。
+ *
+ * @param {number} value 検証対象（0以上であること）
+ * @param {number} limit 上限
+ * @returns {number} 補正後の値（誤差範囲を超える超過は元の値）
+ */
+function clampToLimitWithinFloatingError(value, limit) {
+  if (value <= limit) {
+    return value;
+  }
+  const tolerance = Math.max(limit, 1) * 1e-12;
+  return value - limit <= tolerance ? limit : value;
+}
+
 function requireObject(value, name) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError(`${name} must be an object`);
@@ -252,6 +271,10 @@ export function computeAnnual(input) {
       yieldDenominatorFallback = true;
     }
   }
+  reinvestedDividends = clampToLimitWithinFloatingError(
+    reinvestedDividends,
+    ordinaryDividends + specialDividends,
+  );
   if (reinvestedDividends > ordinaryDividends + specialDividends) {
     throw new RangeError(
       'reinvestedDividends must not exceed ordinaryDividends + specialDividends',
@@ -551,8 +574,13 @@ function normalizeDividendPayment(payment, index, unitBasis) {
     // 対象取得額0として入り利回りを歪めるため、金額によらず弾く
     throw new RangeError(`${name}.eligibleQuantity must not be 0`);
   }
-  const reinvestedAmount = payment.reinvestedAmount ?? 0;
-  requireNonNegative(reinvestedAmount, `${name}.reinvestedAmount`);
+  const reinvestedAmount = clampToLimitWithinFloatingError(
+    requireNonNegative(
+      payment.reinvestedAmount ?? 0,
+      `${name}.reinvestedAmount`,
+    ),
+    amount,
+  );
   if (reinvestedAmount > amount) {
     throw new RangeError(
       `${name}.reinvestedAmount must not exceed ${name}.amount`,

@@ -6,6 +6,8 @@ import {
   instrumentKey,
   normalizeInstrumentName,
   parseTradeCsv,
+  summarizeTrades,
+  tradeContentKey,
 } from '../src/trade-csv.js';
 
 // ダミーサンプルと同形式で、値を変えて再作成したフィクスチャ。
@@ -164,4 +166,103 @@ test('SBI形式: 債券などの買付を投信にしない', () => {
   assert.equal(result.trades.length, 0);
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0].reason, /unsupported transaction/);
+});
+
+test('楽天投信形式: 再投資をkind=reinvestの買付として取り込む', () => {
+  const csv = [
+    '約定日,受渡日,ファンド名,分配金,口座,取引,買付方法,数量［口］,単価,経費,為替レート,受付金額[現地通貨],受渡金額/(ポイント利用)[円],決済通貨',
+    '"2021/2/3","2021/2/8","ダミー投信Ｂ","再投資型","特定","買付","","10,000","10,000","0","-","-","10,000","円"',
+    '"2021/3/3","2021/3/8","ダミー投信Ｂ","再投資型","特定","再投資","","500","10,200","0","-","-","510","円"',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.warnings.length, 0);
+  assert.equal(result.trades[0].kind, 'buy');
+  assert.equal(result.trades[1].side, 'buy');
+  assert.equal(result.trades[1].kind, 'reinvest');
+  assert.equal(result.trades[1].quantity, 500);
+  assert.equal(result.trades[1].amount, 510);
+  // 年間購入額に再投資を含めず、別集計する。
+  assert.deepEqual(summarizeTrades(result.trades, 2021), {
+    purchases: 10000,
+    sales: 0,
+    reinvested: 510,
+    transferInAmount: 0,
+    transferInUnknownCount: 0,
+    purchaseCount: 1,
+    saleCount: 0,
+    reinvestCount: 1,
+    transferInCount: 0,
+  });
+  // 同じ内容でも通常買付と再投資は重複として同一視しない。
+  const asBuy = { ...result.trades[1], kind: 'buy' };
+  assert.notEqual(
+    tradeContentKey(result.trades[1]),
+    tradeContentKey(asBuy),
+  );
+  assert.equal(diffTrades([asBuy], [result.trades[1]]).toAdd.length, 1);
+});
+
+test('SBI形式: 分配金再投資だけを再投資として取り込む', () => {
+  const csv = [
+    '約定日,銘柄,銘柄コード,市場,取引,期限,預り,課税,約定数量,約定単価,手数料/諸経費等,税額,受渡日,受渡金額/決済損益',
+    '"2021/03/03","ダミー投信Ｂ","","--",分配金再投資,"--"," 特定 ","--",500,10200,--,--,"2021/03/08",510',
+    '"2021/03/04","ダミー商事","8880","東証",入庫,"--"," 特定 ","--",100,--,--,--,"2021/03/08",--',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0].assetType, 'fund');
+  assert.equal(result.trades[0].kind, 'reinvest');
+  // SBI約定履歴の入庫は取引名として確認できていないため警告のまま。
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0].reason, /unsupported transaction: 入庫/);
+});
+
+test('楽天国内株形式: 入庫は単価・金額不明でも取り込む', () => {
+  const csv = [
+    '約定日,受渡日,銘柄コード,銘柄名,市場名称,口座区分,取引区分,売買区分,信用区分,弁済期限,数量［株］,単価［円］,手数料［円］,税金等［円］,諸費用［円］,税区分,受渡金額［円］',
+    '"2021/2/3","2021/2/5","8880","ダミー商事","東証","特定","現物","買付","-","-","100","1,000.0","0","0","0","-","100,000"',
+    '"2021/3/3","-","8880","ダミー商事","東証","特定","現物","入庫","-","-","50","-","0","0","0","-","-"',
+    '"2021/4/3","2021/4/5","7770","ダミー電機","東証","特定","現物","入庫","-","-","10","2,000.0","0","0","0","-","20,000"',
+    '"2021/5/3","2021/5/5","8880","ダミー商事","東証","特定","現物","出庫","-","-","10","-","0","0","0","-","-"',
+  ].join('\r\n');
+  const result = parseTradeCsv(csv);
+  assert.equal(result.trades.length, 3);
+  const [, unknown, known] = result.trades;
+  assert.equal(unknown.side, 'buy');
+  assert.equal(unknown.kind, 'transfer_in');
+  assert.equal(unknown.settlementDate, null);
+  assert.equal(unknown.unitPrice, null);
+  assert.equal(unknown.amount, null);
+  assert.equal(known.kind, 'transfer_in');
+  assert.equal(known.unitPrice, 2000);
+  assert.equal(known.amount, 20000);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0].reason, /unsupported transaction: 出庫/);
+  // 入庫は年間購入額に含めず、金額不明分は件数で示す。
+  assert.deepEqual(summarizeTrades(result.trades, 2021), {
+    purchases: 100000,
+    sales: 0,
+    reinvested: 0,
+    transferInAmount: 20000,
+    transferInUnknownCount: 1,
+    purchaseCount: 1,
+    saleCount: 0,
+    reinvestCount: 0,
+    transferInCount: 2,
+  });
+});
+
+test('入庫の読めない単価・金額表示はnullにし、kindとsideの不整合は集計で弾く', () => {
+  const csv = [
+    '約定日,受渡日,銘柄コード,銘柄名,市場名称,口座区分,取引区分,売買区分,信用区分,弁済期限,数量［株］,単価［円］,手数料［円］,税金等［円］,諸費用［円］,税区分,受渡金額［円］',
+    '"2021/3/3","―","8880","ダミー商事","東証","特定","現物","入庫","-","-","50","―","0","0","0","-","―"',
+  ].join('\r\n');
+  const [trade] = parseTradeCsv(csv).trades;
+  assert.equal(trade.settlementDate, null);
+  assert.equal(trade.unitPrice, null);
+  assert.equal(trade.amount, null);
+  assert.throws(
+    () => summarizeTrades([{ ...trade, kind: 'reinvest', side: 'sell', amount: 1 }]),
+    /inconsistent/,
+  );
 });

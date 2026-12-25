@@ -1283,3 +1283,168 @@ test('数量0で平均取得価格が不明な行は同じ銘柄の個別元本�
     );
   }
 });
+
+test('再投資取引は数量と個別元本を更新し、推定明細へ紐付く', () => {
+  const fundSnapshot = {
+    asOfDate: '2020-12-31',
+    positions: [{
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      quantity: 10000,
+      averagePrice: 10000,
+    }],
+  };
+  const reinvest = {
+    date: '2021-03-16',
+    settlementDate: '2021-03-19',
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+    side: 'buy',
+    kind: 'reinvest',
+    quantity: 1000,
+    unitPrice: 9000,
+    amount: 900,
+  };
+  const events = [
+    {
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      settlementDate: '2021-03-15',
+      paymentDate: '2021-03-22',
+      amountPerUnit: 1000,
+      navAfterDistribution: 9000,
+      source: 'dummy-public',
+    },
+    {
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      settlementDate: '2021-09-15',
+      paymentDate: '2021-09-22',
+      amountPerUnit: 1100,
+      navAfterDistribution: 10000,
+      source: 'dummy-public',
+    },
+  ];
+  const estimated = estimateDividendPayments({
+    snapshot: fundSnapshot,
+    trades: [reinvest],
+    events,
+  });
+  // 分配イベント自体は数量を増やさず、再投資取引の分だけ増える。
+  // 1回目は全額特別分配金で、再投資額900円が紐付く。
+  assert.equal(estimated.payments[0].eligibleQuantity, 10000);
+  assert.equal(estimated.payments[0].amount, 1000);
+  assert.equal(estimated.payments[0].reinvestedAmount, 900);
+  // 2回目は再投資後の11000口が対象になる。
+  assert.equal(estimated.payments[1].eligibleQuantity, 11000);
+  const state = estimated.timeline.stateAt('2021-03-31', {
+    assetType: 'fund',
+    code: null,
+    name: 'ダミー投信Ｂ',
+  });
+  assert.equal(state.quantity, 11000);
+  // 特別分配金で9000円へ下がった個別元本に、9000円の再投資が加わる。
+  assert.equal(state.averagePrice, 9000);
+});
+
+test('普通・特別混合の全額再投資でも端数で利益集計が止まらない', () => {
+  // 1,000口、個別元本10,000円/万口、分配1,000円/万口、
+  // 分配落ち後9,996円のため普通996円・特別4円/万口になる。
+  // 全額100円の再投資を按分すると、浮動小数点の端数で特別分の
+  // 再投資額が受取額0.4円をわずかに超え、集計側の超過検証で
+  // RangeErrorになっていた回帰ケース。
+  const estimated = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2020-12-31',
+      positions: [{
+        assetType: 'fund',
+        code: null,
+        name: 'ダミー投信Ｂ',
+        quantity: 1000,
+        averagePrice: 10000,
+      }],
+    },
+    trades: [{
+      date: '2021-03-16',
+      settlementDate: '2021-03-19',
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      side: 'buy',
+      kind: 'reinvest',
+      quantity: 100,
+      unitPrice: 9996,
+      amount: 100,
+    }],
+    events: [{
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      settlementDate: '2021-03-15',
+      paymentDate: '2021-03-22',
+      amountPerUnit: 1000,
+      navAfterDistribution: 9996,
+      source: 'dummy-public',
+    }],
+  });
+  assert.deepEqual(
+    estimated.payments.map((payment) => payment.kind),
+    ['ordinary', 'special'],
+  );
+  for (const payment of estimated.payments) {
+    assert.ok(payment.reinvestedAmount >= 0);
+    assert.ok(payment.reinvestedAmount <= payment.amount);
+  }
+  const summary = summarizeDividendPayments(estimated.payments, {
+    year: 2021,
+    unitBasis: 10000,
+  });
+  assert.ok(Math.abs(summary.ordinaryDividends - 99.6) < 1e-9);
+  assert.ok(Math.abs(summary.specialDividends - 0.4) < 1e-9);
+  assert.ok(Math.abs(summary.reinvestedDividends - 100) < 1e-9);
+  assert.ok(Math.abs(summary.cashDividends) < 1e-9);
+});
+
+test('入庫は単価があれば加重平均し、なければ平均取得価格を不明にする', () => {
+  const stock = { assetType: 'stock', code: '8880', name: 'ダミー商事' };
+  const base = {
+    asOfDate: '2020-12-31',
+    positions: [{ ...stock, quantity: 100, averagePrice: 1000 }],
+  };
+  const known = createHoldingTimeline({
+    snapshot: base,
+    trades: [{
+      date: '2021-02-01',
+      settlementDate: null,
+      ...stock,
+      side: 'buy',
+      kind: 'transfer_in',
+      quantity: 100,
+      unitPrice: 2000,
+      amount: 200000,
+    }],
+  }).stateAt('2021-02-28', stock);
+  assert.equal(known.quantity, 200);
+  assert.equal(known.averagePrice, 1500);
+
+  const unknown = createHoldingTimeline({
+    snapshot: base,
+    trades: [{
+      date: '2021-02-01',
+      settlementDate: null,
+      ...stock,
+      side: 'buy',
+      kind: 'transfer_in',
+      quantity: 100,
+      unitPrice: null,
+      amount: null,
+    }],
+  }).stateAt('2021-02-28', stock);
+  assert.equal(unknown.quantity, 200);
+  assert.equal(unknown.averagePrice, null);
+  assert.equal(unknown.acquisitionCost, null);
+});

@@ -200,6 +200,36 @@ test('入力検証: 不正な数値や再投資額の超過はエラーになる
   assert.throws(() => aggregateRows([], { period: 'monthly' }), TypeError);
 });
 
+test('再投資額の浮動小数点誤差程度の超過は補正し、本当の超過は弾く', () => {
+  // 按分計算の端数で受取額をわずかに超えた明細は境界へ補正される。
+  const summary = summarizeDividendPayments([
+    {
+      paymentDate: '2021-03-22',
+      kind: 'special',
+      eligibleQuantity: 1000,
+      amountPerUnit: 4,
+      amount: 0.4,
+      reinvestedAmount: 0.4000000000000057,
+    },
+  ], { year: 2021, unitBasis: 10000 });
+  assert.equal(summary.reinvestedDividends, 0.4);
+  assert.equal(summary.cashDividends, 0);
+  // 誤差範囲を超える超過は従来どおりエラーにする。
+  assert.throws(
+    () => summarizeDividendPayments([
+      {
+        paymentDate: '2021-03-22',
+        kind: 'special',
+        eligibleQuantity: 1000,
+        amountPerUnit: 4,
+        amount: 0.4,
+        reinvestedAmount: 0.41,
+      },
+    ], { year: 2021, unitBasis: 10000 }),
+    RangeError,
+  );
+});
+
 test('再投資後に価格が動くと、追加口数の損益分だけ現金受取と差が出る', () => {
   // 現金受取: 期首110,000、期末104,000、普通12,000＋特別4,000 → 合計10,000
   const cash = computeAnnual({

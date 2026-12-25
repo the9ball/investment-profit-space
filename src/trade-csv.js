@@ -14,6 +14,12 @@
  * 氏名などの識別子列があっても出力に含めない。外貨建ての投資信託は
  * 対象外とし、決済通貨が円でも為替レートか現地通貨の受付金額に
  * 0でない値がある行は、現地通貨の単価を円として取り込まず警告に回す。
+ * 分配金の再投資（楽天投信の「再投資」、SBIの「分配金再投資」）は
+ * kind=reinvest、楽天国内株の現物移管「入庫」は kind=transfer_in
+ * として取り込む。どちらも数量が増えるため side=buy とし、通常の
+ * 購入額とは分けて集計する。入庫は単価・受渡金額・受渡日が読めない
+ * 場合に null として保持する。出庫やコース変更など、数量の増減と
+ * 取得価格の扱いを確定できない取引は警告に回す。
  */
 
 const SBI_HEADER = [
@@ -242,11 +248,40 @@ function headerMatches(row, header) {
   return header.every((name, index) => (row[index] ?? '').trim() === name);
 }
 
+function parseOptionalNumber(value, name) {
+  try {
+    return parseNumber(value, name);
+  } catch {
+    // 入庫の単価・金額は「-」以外の読めない表示でも不明として保持する。
+    return null;
+  }
+}
+
+function parseOptionalDate(value, name) {
+  const text = String(value ?? '').trim();
+  if (text === '' || text === '-' || text === '--') {
+    return null;
+  }
+  try {
+    return parseDate(text, name);
+  } catch {
+    // 入庫の受渡日は読めない表示でも不明として保持する。
+    return null;
+  }
+}
+
 function validateTradeValues(trade, line) {
   if (!(trade.quantity > 0)) {
     throw new TypeError(`line ${line} quantity must be positive`);
   }
-  if (trade.unitPrice < 0 || trade.amount < 0) {
+  // 単価・金額が不明でもよいのは入庫だけ。通常買付・再投資・売却の
+  // 必須検証は維持する。
+  if (trade.kind !== 'transfer_in' &&
+      (trade.unitPrice === null || trade.amount === null)) {
+    throw new TypeError(`line ${line} unitPrice and amount are required`);
+  }
+  if ((trade.unitPrice !== null && trade.unitPrice < 0) ||
+      (trade.amount !== null && trade.amount < 0)) {
     throw new TypeError(`line ${line} unitPrice and amount must be non-negative`);
   }
   return trade;
@@ -276,20 +311,31 @@ function parseSbi(rows) {
     // 債券など株式・投信以外の買付を投信と誤認しないよう、認識できる
     // 取引名だけを取り込み、それ以外は警告に回す。
     let side = null;
+    let kind = null;
     let assetType = null;
     if (/取消|訂正|信用/.test(transaction)) {
       side = null;
+    } else if (transaction === '分配金再投資') {
+      // SBI約定履歴で確認できる再投資の取引名はこれだけである。
+      // 入庫に相当する取引名は確認できないため警告のままにする。
+      side = 'buy';
+      kind = 'reinvest';
+      assetType = 'fund';
     } else if (/^株式現物買/.test(transaction)) {
       side = 'buy';
+      kind = 'buy';
       assetType = 'stock';
     } else if (/^株式現物売/.test(transaction)) {
       side = 'sell';
+      kind = 'sell';
       assetType = 'stock';
     } else if (/^投信.*買付$/.test(transaction)) {
       side = 'buy';
+      kind = 'buy';
       assetType = 'fund';
     } else if (/^投信.*解約$/.test(transaction)) {
       side = 'sell';
+      kind = 'sell';
       assetType = 'fund';
     }
     if (side === null) {
@@ -305,6 +351,7 @@ function parseSbi(rows) {
       code,
       name: (row[1] ?? '').trim(),
       side,
+      kind,
       quantity: requireNumber(row[8], `line ${line} quantity`),
       unitPrice: requireNumber(row[9], `line ${line} unitPrice`),
       amount: requireNumber(row[13], `line ${line} amount`),
@@ -329,10 +376,16 @@ function parseRakutenFund(rows) {
     const line = headerIndex + offset + 2;
     const transaction = (row[5] ?? '').trim();
     let side = null;
+    let kind = null;
     if (transaction === '買付') {
       side = 'buy';
+      kind = 'buy';
+    } else if (transaction === '再投資') {
+      side = 'buy';
+      kind = 'reinvest';
     } else if (transaction === '解約') {
       side = 'sell';
+      kind = 'sell';
     }
     if (side === null) {
       warnings.push({ line, reason: `unsupported transaction: ${transaction}` });
@@ -374,6 +427,7 @@ function parseRakutenFund(rows) {
       code: null,
       name: (row[2] ?? '').trim(),
       side,
+      kind,
       quantity: requireNumber(row[7], `line ${line} quantity`),
       unitPrice: requireNumber(row[8], `line ${line} unitPrice`),
       amount,
@@ -403,26 +457,42 @@ function parseRakutenStock(rows) {
     }
     const transaction = (row[7] ?? '').trim();
     let side = null;
+    let kind = null;
     if (transaction === '買付' || transaction === '積立') {
       side = 'buy';
+      kind = 'buy';
+    } else if (transaction === '入庫') {
+      // 現物移管の入庫。単価・受渡金額・受渡日が表示されない場合が
+      // あるため、不明は例外にせず null として保持する。
+      side = 'buy';
+      kind = 'transfer_in';
     } else if (transaction === '売付') {
       side = 'sell';
+      kind = 'sell';
     }
     if (side === null) {
       warnings.push({ line, reason: `unsupported transaction: ${transaction}` });
       continue;
     }
+    const transferIn = kind === 'transfer_in';
     trades.push(validateTradeValues(makeTrade({
       date: parseDate(row[0], `line ${line} date`),
-      settlementDate: parseDate(row[1], `line ${line} settlementDate`),
+      settlementDate: transferIn
+        ? parseOptionalDate(row[1], `line ${line} settlementDate`)
+        : parseDate(row[1], `line ${line} settlementDate`),
       broker: 'rakuten',
       assetType: 'stock',
       code: (row[2] ?? '').trim() || null,
       name: (row[3] ?? '').trim(),
       side,
+      kind,
       quantity: requireNumber(row[10], `line ${line} quantity`),
-      unitPrice: requireNumber(row[11], `line ${line} unitPrice`),
-      amount: requireNumber(row[16], `line ${line} amount`),
+      unitPrice: transferIn
+        ? parseOptionalNumber(row[11], `line ${line} unitPrice`)
+        : requireNumber(row[11], `line ${line} unitPrice`),
+      amount: transferIn
+        ? parseOptionalNumber(row[16], `line ${line} amount`)
+        : requireNumber(row[16], `line ${line} amount`),
       pointsUsed: 0,
     }), line));
   }
@@ -434,9 +504,11 @@ function parseRakutenStock(rows) {
  *
  * 出力の取引明細は date（約定日）、settlementDate（受渡日）、broker、
  * assetType（stock/fund）、code（投信は null）、name、normalizedName、
- * instrumentKey、side（buy/sell）、quantity、unitPrice（株式は円/株、
- * 投信は円/1万口）、amount（受渡金額）、pointsUsed（うちポイント利用）
- * を持つ。口座区分と識別子は含めない。
+ * instrumentKey、side（数量の増減方向。buy/sell）、kind（buy/sell/
+ * reinvest/transfer_in）、quantity、unitPrice（株式は円/株、投信は
+ * 円/1万口。入庫で不明なら null）、amount（受渡金額。入庫で不明なら
+ * null）、pointsUsed（うちポイント利用）を持つ。再投資と入庫は
+ * side=buy だが通常の購入額には含めない。口座区分と識別子は含めない。
  *
  * @param {string|ArrayBuffer|Uint8Array} input CSVの文字列またはバイト列
  * @returns {{format: string, encoding: string, trades: Array<object>,
@@ -468,11 +540,100 @@ export function tradeContentKey(trade) {
     trade.settlementDate,
     trade.instrumentKey ?? instrumentKey(trade),
     trade.side,
+    // kind がない既存明細は side と同じ通常売買として扱い、既存の
+    // 内容キーと一致させる。再投資・入庫は通常買付と同一視しない。
+    trade.kind ?? trade.side,
     trade.quantity,
     trade.unitPrice,
     trade.amount,
     trade.pointsUsed ?? 0,
   ].join('|');
+}
+
+/**
+ * 取引明細を年ごとに集計する。
+ *
+ * purchases は通常買付（積立を含む）だけ、sales は売却だけを数える。
+ * 再投資は reinvested、入庫は transferInAmount に分けて集計し、
+ * どちらも purchases に含めない。入庫は外部からの資産流入であり、
+ * 年間利益の恒等式では購入と同様に差し引く対象になるため、金額が
+ * 分かる分は transferInAmount を購入額へ加えて使う。金額不明の入庫は
+ * transferInUnknownCount に数え、その年の年間利益は概算か N/A とする。
+ *
+ * @param {Array<object>} trades 共通形式の取引明細
+ * @param {number} [year] 対象年（約定日の年）。省略時は全期間
+ * @returns {{purchases: number, sales: number, reinvested: number,
+ *   transferInAmount: number, transferInUnknownCount: number,
+ *   purchaseCount: number, saleCount: number, reinvestCount: number,
+ *   transferInCount: number}}
+ */
+export function summarizeTrades(trades, year = null) {
+  if (!Array.isArray(trades)) {
+    throw new TypeError('trades must be an array');
+  }
+  if (year !== null && !Number.isInteger(year)) {
+    throw new TypeError('year must be an integer or null');
+  }
+  const summary = {
+    purchases: 0,
+    sales: 0,
+    reinvested: 0,
+    transferInAmount: 0,
+    transferInUnknownCount: 0,
+    purchaseCount: 0,
+    saleCount: 0,
+    reinvestCount: 0,
+    transferInCount: 0,
+  };
+  for (const [index, trade] of trades.entries()) {
+    if (year !== null && Number(String(trade.date).slice(0, 4)) !== year) {
+      continue;
+    }
+    const kind = trade.kind ?? trade.side;
+    const kindSide = {
+      buy: 'buy',
+      sell: 'sell',
+      reinvest: 'buy',
+      transfer_in: 'buy',
+    }[kind];
+    if (kindSide === undefined || kindSide !== trade.side) {
+      throw new TypeError(`trades[${index}].kind is inconsistent with side`);
+    }
+    const amount = trade.amount ?? null;
+    if (kind !== 'transfer_in' &&
+        (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0)) {
+      throw new TypeError(`trades[${index}].amount must be a non-negative number`);
+    }
+    if (amount !== null &&
+        (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0)) {
+      throw new TypeError(`trades[${index}].amount must be a non-negative number or null`);
+    }
+    switch (kind) {
+      case 'buy':
+        summary.purchases += amount;
+        summary.purchaseCount += 1;
+        break;
+      case 'sell':
+        summary.sales += amount;
+        summary.saleCount += 1;
+        break;
+      case 'reinvest':
+        summary.reinvested += amount;
+        summary.reinvestCount += 1;
+        break;
+      case 'transfer_in':
+        summary.transferInCount += 1;
+        if (amount === null) {
+          summary.transferInUnknownCount += 1;
+        } else {
+          summary.transferInAmount += amount;
+        }
+        break;
+      default:
+        throw new TypeError(`trades[${index}].kind is unsupported: ${kind}`);
+    }
+  }
+  return summary;
 }
 
 /**
