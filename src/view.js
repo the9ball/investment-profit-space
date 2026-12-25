@@ -2,6 +2,12 @@
 // 推定年次データの一括投入判定）。UIコード自体はリポジトリに含めず、
 // ここではダミーデータで検証できる判定だけを切り出す。
 
+// DB由来のフラグは 0/1 で来ることがある。true と 1 を真として扱い、
+// 予測が実績扱いになる取り違えを防ぐ。
+function isTrueFlag(value) {
+  return value === true || value === 1;
+}
+
 function requireArray(value, name) {
   if (!Array.isArray(value)) throw new TypeError(`${name} must be an array`);
   return value;
@@ -55,8 +61,8 @@ export function sortProfitRows(rows, key, direction = 'desc') {
 
 /** 配当明細の区分判定: 'forecast' | 'estimated' | 'manual'。 */
 export function dividendPaymentCategory(payment) {
-  if (payment.forecast === true) return 'forecast';
-  if (payment.estimated === true) return 'estimated';
+  if (isTrueFlag(payment.forecast)) return 'forecast';
+  if (isTrueFlag(payment.estimated)) return 'estimated';
   return 'manual';
 }
 
@@ -77,7 +83,7 @@ export function selectDividendPayments(payments, options = {}) {
     throw new TypeError('options.includeForecast must be a boolean');
   }
   if (includeForecast) return [...payments];
-  return payments.filter((p) => p.forecast !== true);
+  return payments.filter((p) => !isTrueFlag(p.forecast));
 }
 
 /**
@@ -127,9 +133,34 @@ export function filterDividendPayments(payments, criteria = {}) {
 export function mergeEstimatedAnnualRecords(existing, incoming) {
   requireArray(existing, 'existing');
   requireArray(incoming, 'incoming');
+  // holdingId / year が欠けたレコード（DB列名 holding_id のまま等）を
+  // キー化すると、別銘柄同士が同じキーになって無言で上書きし合う。
+  // 投入前に全件検証し、不正なら例外で止める。
+  const validate = (records, name) => {
+    records.forEach((r, i) => {
+      if (r === null || typeof r !== 'object') {
+        throw new TypeError(`${name}[${i}] must be an object`);
+      }
+      const id = r.holdingId;
+      if (!((typeof id === 'string' && id !== '') || Number.isFinite(id))) {
+        throw new TypeError(`${name}[${i}].holdingId is required`);
+      }
+      if (!Number.isInteger(r.year)) {
+        throw new TypeError(`${name}[${i}].year must be an integer`);
+      }
+    });
+  };
+  validate(existing, 'existing');
+  validate(incoming, 'incoming');
   const keyOf = (r) => `${r.holdingId}\u0000${r.year}`;
   const records = existing.map((r) => ({ ...r }));
-  const index = new Map(records.map((r, i) => [keyOf(r), i]));
+  const index = new Map();
+  records.forEach((r, i) => {
+    if (index.has(keyOf(r))) {
+      throw new TypeError(`existing has duplicate holdingId/year: ${r.holdingId}/${r.year}`);
+    }
+    index.set(keyOf(r), i);
+  });
   let added = 0;
   let updated = 0;
   let skipped = 0;
@@ -138,9 +169,11 @@ export function mergeEstimatedAnnualRecords(existing, incoming) {
     const at = index.get(keyOf(record));
     if (at === undefined) {
       index.set(keyOf(record), records.length);
-      records.push({ ...record, estimated: true });
+      // 新規追加でも incoming の id は持ち込まない（既存idとの重複防止）。
+      const { id: _newId, ...rest } = record;
+      records.push({ ...rest, estimated: true });
       added += 1;
-    } else if (records[at].estimated === true) {
+    } else if (isTrueFlag(records[at].estimated)) {
       const { id: _ignored, ...rest } = record;
       records[at] = { ...records[at], ...rest, estimated: true };
       updated += 1;
