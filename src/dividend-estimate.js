@@ -53,6 +53,24 @@ function requireNonNegative(value, name) {
   return value;
 }
 
+/**
+ * 按分結果を0以上・受取額以下へ補正する。ただし浮動小数点誤差の
+ * 範囲（上限に対する相対1e-12）を超えるずれは補正せず、そのまま
+ * 返して集計側の超過検証で弾かせる。
+ */
+function clampAllocatedWithinFloatingError(value, amount, scale) {
+  // 端数の大きさは按分の母数（分配総額）の規模で決まるため、
+  // 受取額が小さい側でも総額を基準に誤差範囲を取る。
+  const tolerance = Math.max(amount, scale, 1) * 1e-12;
+  if (value < 0 && value >= -tolerance) {
+    return 0;
+  }
+  if (value > amount && value - amount <= tolerance) {
+    return amount;
+  }
+  return value;
+}
+
 function unitBasis(assetType) {
   return assetType === 'fund' ? 10000 : 1;
 }
@@ -704,10 +722,19 @@ export function estimateDividendPayments(input) {
     }
     const ordinaryAmount = (state.quantity * ordinaryPerUnit) / basis;
     const specialAmount = (state.quantity * specialPerUnit) / basis;
-    const ordinaryReinvested = totalAmount > 0
-      ? (reinvestedTotal * ordinaryAmount) / totalAmount
-      : 0;
-    const specialReinvested = reinvestedTotal - ordinaryReinvested;
+    // 全額再投資の比例配分では、浮動小数点の端数で片側が受取額を
+    // わずかに超えることがある（例: 普通99.6円・特別0.4円で特別分が
+    // 0.4000000000000057円）。誤差範囲内だけ境界へ補正する。
+    const ordinaryReinvested = clampAllocatedWithinFloatingError(
+      totalAmount > 0 ? (reinvestedTotal * ordinaryAmount) / totalAmount : 0,
+      ordinaryAmount,
+      totalAmount,
+    );
+    const specialReinvested = clampAllocatedWithinFloatingError(
+      reinvestedTotal - ordinaryReinvested,
+      specialAmount,
+      totalAmount,
+    );
 
     const base = {
       paymentDate: event.paymentDate,

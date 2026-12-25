@@ -1351,6 +1351,64 @@ test('再投資取引は数量と個別元本を更新し、推定明細へ紐�
   assert.equal(state.averagePrice, 9000);
 });
 
+test('普通・特別混合の全額再投資でも端数で利益集計が止まらない', () => {
+  // 1,000口、個別元本10,000円/万口、分配1,000円/万口、
+  // 分配落ち後9,996円のため普通996円・特別4円/万口になる。
+  // 全額100円の再投資を按分すると、浮動小数点の端数で特別分の
+  // 再投資額が受取額0.4円をわずかに超え、集計側の超過検証で
+  // RangeErrorになっていた回帰ケース。
+  const estimated = estimateDividendPayments({
+    snapshot: {
+      asOfDate: '2020-12-31',
+      positions: [{
+        assetType: 'fund',
+        code: null,
+        name: 'ダミー投信Ｂ',
+        quantity: 1000,
+        averagePrice: 10000,
+      }],
+    },
+    trades: [{
+      date: '2021-03-16',
+      settlementDate: '2021-03-19',
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      side: 'buy',
+      kind: 'reinvest',
+      quantity: 100,
+      unitPrice: 9996,
+      amount: 100,
+    }],
+    events: [{
+      assetType: 'fund',
+      code: null,
+      name: 'ダミー投信Ｂ',
+      settlementDate: '2021-03-15',
+      paymentDate: '2021-03-22',
+      amountPerUnit: 1000,
+      navAfterDistribution: 9996,
+      source: 'dummy-public',
+    }],
+  });
+  assert.deepEqual(
+    estimated.payments.map((payment) => payment.kind),
+    ['ordinary', 'special'],
+  );
+  for (const payment of estimated.payments) {
+    assert.ok(payment.reinvestedAmount >= 0);
+    assert.ok(payment.reinvestedAmount <= payment.amount);
+  }
+  const summary = summarizeDividendPayments(estimated.payments, {
+    year: 2021,
+    unitBasis: 10000,
+  });
+  assert.ok(Math.abs(summary.ordinaryDividends - 99.6) < 1e-9);
+  assert.ok(Math.abs(summary.specialDividends - 0.4) < 1e-9);
+  assert.ok(Math.abs(summary.reinvestedDividends - 100) < 1e-9);
+  assert.ok(Math.abs(summary.cashDividends) < 1e-9);
+});
+
 test('入庫は単価があれば加重平均し、なければ平均取得価格を不明にする', () => {
   const stock = { assetType: 'stock', code: '8880', name: 'ダミー商事' };
   const base = {
