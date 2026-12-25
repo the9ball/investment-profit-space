@@ -30,7 +30,12 @@ export function sortProfitRows(rows, key, direction = 'desc') {
     throw new TypeError("direction must be 'asc' or 'desc'");
   }
   const sign = direction === 'asc' ? 1 : -1;
-  const pinned = (row) => row.isTotal === true || (key !== 'name' && !Number.isFinite(row[key]));
+  const isNaRow = (row) =>
+    !Number.isFinite(row.dividends) ||
+    !Number.isFinite(row.priceGain) ||
+    !Number.isFinite(row.total);
+  const pinned = (row) =>
+    row.isTotal === true || isNaRow(row) || (key !== 'name' && !Number.isFinite(row[key]));
   return [...rows].sort((a, b) => {
     if (pinned(a) !== pinned(b)) return pinned(a) ? 1 : -1;
     if (pinned(a) && pinned(b)) {
@@ -57,7 +62,10 @@ export function dividendPaymentCategory(payment) {
 
 /**
  * 実績のみ／予想込みの切り替え。includeForecast=false では予測明細を除く。
- * 既定は実績のみ。
+ * 既定は実績のみ。実績投入時の同銘柄・同基準月予測の置換は投入側（UI/DB）の
+ * 責務で、本関数は置換済みの明細列を前提とする（未置換の実績と予測を渡すと
+ * 両方が返り二重計上になる）。区分は forecast / estimated / manual の3つで、
+ * 「実績」は forecast でない estimated と manual の総称である。
  */
 export function selectDividendPayments(payments, options = {}) {
   requireArray(payments, 'payments');
@@ -74,7 +82,8 @@ export function selectDividendPayments(payments, options = {}) {
 
 /**
  * 配当・分配金明細リストの絞り込み。種別・区分・年・銘柄名部分一致の
- * 組み合わせ（未指定は全件）。年は支払日の年で判定する。
+ * 組み合わせ（未指定は全件）。年は支払日の年で判定する。種別は明細の
+ * type、なければ推定明細（estimateDividendPayments）の assetType で判定する。
  */
 export function filterDividendPayments(payments, criteria = {}) {
   requireArray(payments, 'payments');
@@ -96,7 +105,7 @@ export function filterDividendPayments(payments, criteria = {}) {
   }
   const q = String(query).trim().toLowerCase();
   return payments.filter((p) => {
-    if (type !== null && p.type !== type) return false;
+    if (type !== null && (p.type ?? p.assetType) !== type) return false;
     if (category !== null && dividendPaymentCategory(p) !== category) return false;
     if (year !== null) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.paymentDate))) return false;

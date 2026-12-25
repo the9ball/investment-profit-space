@@ -100,3 +100,19 @@ test('推定年次データの更新は既存idを保持し、検証は異常系
     0,
   );
 });
+
+test('銘柄名ソートでもN/A行と合計行は末尾に固定される', () => {
+  const asc = sortProfitRows(rows, 'name', 'asc').map((r) => r.name);
+  assert.deepEqual(asc, ['ダミー株A', 'ダミー投信B', 'ダミー株C', '合計']);
+  const desc = sortProfitRows(rows, 'name', 'desc').map((r) => r.name);
+  assert.deepEqual(desc, ['ダミー投信B', 'ダミー株A', 'ダミー株C', '合計']);
+});
+
+test('推定明細のassetTypeでも種別絞り込みできる', () => {
+  const estimated = [
+    { name: 'ダミー株A', assetType: 'stock', paymentDate: '2026-06-30', estimated: true },
+    { name: 'ダミー投信B', assetType: 'fund', paymentDate: '2026-03-31', estimated: true },
+  ];
+  assert.equal(filterDividendPayments(estimated, { type: 'stock' }).length, 1);
+  assert.equal(filterDividendPayments(estimated, { type: 'fund' }).length, 1);
+});
