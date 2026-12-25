@@ -22,6 +22,15 @@
  * こと（fail-closed）。本当の移管であることを確認済みの入庫は、
  * confirmedTransfers として明示することで未分類から外せる。
  *
+ * 開始スナップショットの保有を initialQuantities で渡す場合は、
+ * その起点日 asOfDate が必須である。initialQuantities は起点日
+ * までの約定を反映した保有数量とし、起点日以前に約定した明細は
+ * 分割直前数量へ二重に数えない。切り捨ては initialQuantities に
+ * 存在する銘柄だけに適用し、載っていない銘柄は明細が完全な履歴
+ * である前提で全明細を数える。スナップショットは分割反映前の
+ * 数量でなければならない。分割入庫の約定日以降の起点では約定基準
+ * で分割反映後の数量を持つため、分類せず警告に残す。
+ *
  * 分類された stock_split は数量だけを増やし、購入額・取得原価総額
  * には加えない。平均取得価格は分割比率に応じて下がる。
  * 株式併合（比率1未満で数量が減る）は扱わない。
@@ -118,7 +127,13 @@ function normalizeConfirmedTransfer(transfer, index) {
  * @param {object} [options.initialQuantities={}]
  *   開始スナップショット時点の保有数量（銘柄コード→数量）。
  *   明細に現れない開始保有を分割直前数量へ含めるために明示する。
- *   明示がなく明細も不足する場合は数量不一致で未分類に残る
+ *   明示がなく明細も不足する場合は数量不一致で未分類に残る。
+ *   渡す場合は options.asOfDate が必須で、数量は分割反映前の
+ *   ものとする
+ * @param {string} [options.asOfDate]
+ *   initialQuantities の起点日（YYYY-MM-DD）。起点日までの約定は
+ *   initialQuantities に反映済みとして扱い、起点日以前に約定した
+ *   明細は分割直前数量へ数えない（二重計上防止）
  * @returns {{trades: Array<object>, warnings: Array<object>,
  *   unclassifiedTransferIns: Array<object>}}
  */
@@ -145,6 +160,18 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
         `options.initialQuantities.${code} must be a non-negative number`,
       );
     }
+  }
+  // 起点日なしでは、開始保有と起点以前の明細が二重に数えられるか
+  // 判別できないため、initialQuantities と一緒に必須とする。
+  const hasInitialQuantities = Object.keys(initialQuantities).length > 0;
+  const asOfDate =
+    options.asOfDate === undefined
+      ? null
+      : requireDate(options.asOfDate, 'options.asOfDate');
+  if (hasInitialQuantities && asOfDate === null) {
+    throw new TypeError(
+      'options.asOfDate is required when options.initialQuantities is given',
+    );
   }
   const result = trades.map((trade) => ({ ...trade }));
   const warnings = [];
@@ -244,6 +271,18 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
       .sort((a, b) => a.date.localeCompare(b.date));
     for (const trade of sorted) {
       if (trade.date >= date) break;
+      // 起点日までの約定は initialQuantities に反映済みのため
+      // 数えない。同じスナップショットと起点以前の明細を併用しても
+      // 保有が二重にならないようにする。切り捨ては開始保有を明示
+      // した銘柄だけに限り、載っていない銘柄の明細は切り捨てない
+      // （渡し忘れで分割直前数量が小さくなり移管を吸収しないため）。
+      if (
+        asOfDate !== null &&
+        Object.hasOwn(initialQuantities, code) &&
+        trade.date <= asOfDate
+      ) {
+        continue;
+      }
       quantity += trade.side === 'buy' ? trade.quantity : -trade.quantity;
     }
     return quantity;
@@ -282,6 +321,23 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
       });
       continue;
     }
+    if (
+      asOfDate !== null &&
+      Object.hasOwn(initialQuantities, group.code) &&
+      asOfDate >= firstDate
+    ) {
+      // 分割入庫の約定日以降のスナップショットは約定基準で分割
+      // 反映後の数量を持つため、分割直前数量として使うと分割が
+      // 再適用される。分類せず警告に残す（fail-closed）。
+      warnings.push({
+        code: group.code,
+        settlementDate: group.settlementDate,
+        reason: 'initial snapshot is not before split transfer',
+        transferQuantity: group.quantity,
+        ratio: event.ratio,
+      });
+      continue;
+    }
     const prior = quantityBefore(group.code, firstDate);
     const expected = prior * (event.ratio - 1);
     // 許容誤差は端数株の現金精算で説明できる範囲だけに限る。
@@ -311,6 +367,19 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
         ratio: event.ratio,
       });
       continue;
+    }
+    if (shortage > epsilon) {
+      // 端数切り捨ての許容で分類した場合、不足分に本当の移管が
+      // 混ざっていても数量だけでは区別できないため警告に残す。
+      warnings.push({
+        code: group.code,
+        settlementDate: group.settlementDate,
+        reason: 'split classified with fractional shortage tolerance',
+        priorQuantity: prior,
+        transferQuantity: group.quantity,
+        expectedQuantity: expected,
+        ratio: event.ratio,
+      });
     }
     for (const index of group.indexes) {
       result[index] = {

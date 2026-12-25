@@ -328,7 +328,7 @@ test('開始スナップショットの保有は initialQuantities で明示で�
   const withInitial = classifyStockSplitTransfers(
     trades,
     [{ ...event, ratio: 2 }],
-    { initialQuantities: { 1111: 100 } },
+    { initialQuantities: { 1111: 100 }, asOfDate: '2025-12-31' },
   );
   assert.equal(withInitial.trades[0].kind, 'stock_split');
   const without = classifyStockSplitTransfers(trades, [{ ...event, ratio: 2 }]);
@@ -530,4 +530,132 @@ test('保存済み分割行があるイベントへ追加行を自動吸収し�
     ),
     true,
   );
+});
+
+test('initialQuantities には起点日 asOfDate が必須', () => {
+  assert.throws(
+    () =>
+      classifyStockSplitTransfers(
+        [splitTransfer({ quantity: 100 })],
+        [{ ...event, ratio: 2 }],
+        { initialQuantities: { 1111: 100 } },
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      classifyStockSplitTransfers(
+        [splitTransfer({ quantity: 100 })],
+        [{ ...event, ratio: 2 }],
+        { initialQuantities: { 1111: 100 }, asOfDate: '2025-13-01' },
+      ),
+    TypeError,
+  );
+});
+
+test('開始保有と起点以前の明細を併用しても二重に数えない', () => {
+  // 買付100株が開始スナップショット（起点日2025-12-31、100株）に
+  // 反映済みで、同じ明細も渡される場合。分割直前は200株ではなく
+  // 100株であり、2分割の入庫100株だけが分類される。
+  const { trades: classified, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [buy(), splitTransfer({ quantity: 100, amount: null })],
+      [{ ...event, ratio: 2 }],
+      { initialQuantities: { 1111: 100 }, asOfDate: '2025-12-31' },
+    );
+  assert.equal(classified[1].kind, 'stock_split');
+  assert.deepEqual(unclassifiedTransferIns, []);
+});
+
+test('二重計上で本当の移管まで分割に吸収しない', () => {
+  // 分割入庫100株と本当の移管100株が同日に並ぶ場合。開始保有と
+  // 起点以前の買付明細を二重に数えると期待増加が200株になり
+  // 両方とも分類されて移管原価が消えるが、正しくは期待100株に
+  // 対して合計200株のため未分類に残る。
+  const { trades: classified, warnings, unclassifiedTransferIns } =
+    classifyStockSplitTransfers(
+      [
+        buy(),
+        splitTransfer({ quantity: 100, amount: null }),
+        splitTransfer({ quantity: 100, amount: 150000, unitPrice: 1500 }),
+      ],
+      [{ ...event, ratio: 2 }],
+      { initialQuantities: { 1111: 100 }, asOfDate: '2025-12-31' },
+    );
+  assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+  assert.equal(unclassifiedTransferIns.length, 2);
+  assert.equal(warnings[0].reason, 'split quantity mismatch');
+  assert.equal(warnings[0].priorQuantity, 100);
+});
+
+test('起点日より後の明細は分割直前数量に数える', () => {
+  // 開始保有100株（起点日2025-01-01）＋起点後の買付100株で
+  // 分割直前200株。3分割の期待増加400株の入庫が分類される。
+  const { trades: classified } = classifyStockSplitTransfers(
+    [buy(), splitTransfer({ quantity: 400, amount: null })],
+    [event],
+    { initialQuantities: { 1111: 100 }, asOfDate: '2025-01-01' },
+  );
+  assert.equal(classified[1].kind, 'stock_split');
+});
+
+test('端数許容で分類した場合は警告に残す', () => {
+  // 保有101株・1.5分割で期待増加50.5株、入庫50株は端数切り捨て
+  // として分類するが、移管の混入と区別できないため警告を出す。
+  const { trades: classified, warnings } = classifyStockSplitTransfers(
+    [buy({ quantity: 101 }), splitTransfer({ quantity: 50 })],
+    [{ ...event, ratio: 1.5 }],
+  );
+  assert.equal(classified[1].kind, 'stock_split');
+  assert.equal(warnings.length, 1);
+  assert.equal(
+    warnings[0].reason,
+    'split classified with fractional shortage tolerance',
+  );
+});
+
+test('asOfDate だけでは開始保有未明示の銘柄の明細を切り捨てない', () => {
+  // 開始保有を明示していない銘柄では起点日以前の買付も数える。
+  // 切り捨てると分割直前数量が小さくなり、本当の移管を吸収し得る。
+  for (const options of [
+    { asOfDate: '2025-12-31' },
+    { initialQuantities: { 2222: 10 }, asOfDate: '2025-12-31' },
+  ]) {
+    const { trades: classified, unclassifiedTransferIns } =
+      classifyStockSplitTransfers(
+        [
+          buy(),
+          buy({ date: '2026-01-10', settlementDate: '2026-01-15' }),
+          splitTransfer({ quantity: 100, amount: 150000, unitPrice: 1500 }),
+        ],
+        [{ ...event, ratio: 2 }],
+        options,
+      );
+    assert.equal(classified[2].kind, 'transfer_in');
+    assert.equal(unclassifiedTransferIns.length, 1);
+  }
+});
+
+test('分割入庫の約定日以降のスナップショットでは分類しない', () => {
+  // 起点日が分割入庫の約定日以降だと、開始保有は約定基準で分割
+  // 反映後の数量を持つため、分割直前数量として使わない。
+  for (const asOfDate of ['2026-03-27', '2026-03-30', '2026-04-02']) {
+    const { trades: classified, warnings, unclassifiedTransferIns } =
+      classifyStockSplitTransfers(
+        [
+          splitTransfer({ quantity: 100, amount: null }),
+          splitTransfer({ quantity: 100, amount: 150000, unitPrice: 1500 }),
+        ],
+        [{ ...event, ratio: 2 }],
+        { initialQuantities: { 1111: 200 }, asOfDate },
+      );
+    assert.equal(classified.filter((t) => t.kind === 'stock_split').length, 0);
+    assert.equal(unclassifiedTransferIns.length, 2);
+    assert.equal(
+      warnings.some(
+        (w) => w.reason === 'initial snapshot is not before split transfer',
+      ),
+      true,
+    );
+  }
 });
