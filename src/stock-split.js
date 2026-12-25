@@ -33,6 +33,10 @@
  * 入庫の約定日以降の起点では、効力発生日前でも約定基準で分割
  * 反映後の数量を持つ。どちらも分類せず警告に残す。つまり起点日
  * は効力発生日と入庫約定日のうち早い方より前でなければならない。
+ * ただし保存済み分割（kind=stock_split）については、効力発生日
+ * （なければ受渡日）以降・約定日前の起点では開始保有に反映済みの
+ * ため、後続分割の分割直前数量へ再加算しない。開始保有を明示して
+ * いない銘柄では明細が完全な履歴である前提で保存済み分割も数える。
  *
  * 分類された stock_split は数量だけを増やし、購入額・取得原価総額
  * には加えない。平均取得価格は分割比率に応じて下がる。
@@ -114,6 +118,27 @@ function normalizeConfirmedTransfer(transfer, index) {
 }
 
 /**
+ * 効力発生日（なければ受渡日）以降・約定日前のスナップショットに
+ * 既に反映済みの保存済み分割行か。証券会社の保有表示は効力発生
+ * 時点で分割反映後の数量・平均取得価格になる一方、CSVの分割入庫
+ * 行は受渡日（約定日）がその後になることがある。そのまま約定日順
+ * に再生すると分割が二重に適用されるため、反映済みとして除外する。
+ * 前提として、効力発生日以降のスナップショットは分割反映後の
+ * 数量・平均取得価格でなければならない。配当推定
+ * （src/dividend-estimate.js）と後続分割の数量再生で共通に使う。
+ */
+export function isSplitAlreadyReflectedInSnapshot(trade, asOfDate) {
+  const reflectedFrom = trade.splitEffectiveDate ?? trade.settlementDate;
+  return (
+    trade.kind === 'stock_split' &&
+    reflectedFrom != null &&
+    asOfDate != null &&
+    reflectedFrom <= asOfDate &&
+    trade.date > asOfDate
+  );
+}
+
+/**
  * 入庫明細のうち、明示された株式分割イベントに一致するものを
  * kind=stock_split へ分類する。入力の trades は変更しない。
  *
@@ -137,7 +162,10 @@ function normalizeConfirmedTransfer(transfer, index) {
  * @param {string} [options.asOfDate]
  *   initialQuantities の起点日（YYYY-MM-DD）。起点日までの約定は
  *   initialQuantities に反映済みとして扱い、起点日以前に約定した
- *   明細は分割直前数量へ数えない（二重計上防止）
+ *   明細は分割直前数量へ数えない（二重計上防止）。効力発生日
+ *   （なければ受渡日）が起点日以前で約定日が起点日より後の
+ *   保存済み分割行も、開始保有を明示した銘柄では反映済みとして
+ *   数えない（後続分割の数量再生での二重計上防止）
  * @returns {{trades: Array<object>, warnings: Array<object>,
  *   unclassifiedTransferIns: Array<object>}}
  */
@@ -277,13 +305,18 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
       if (trade.date >= date) break;
       // 起点日までの約定は initialQuantities に反映済みのため
       // 数えない。同じスナップショットと起点以前の明細を併用しても
-      // 保有が二重にならないようにする。切り捨ては開始保有を明示
-      // した銘柄だけに限り、載っていない銘柄の明細は切り捨てない
-      // （渡し忘れで分割直前数量が小さくなり移管を吸収しないため）。
+      // 保有が二重にならないようにする。効力発生日（なければ
+      // 受渡日）が起点日以前で約定日が起点日より後の保存済み分割
+      // 行も、開始保有に反映済みのため数えない（後続分割の直前
+      // 数量を膨らませて本当の移管を吸収しないため）。切り捨ては
+      // 開始保有を明示した銘柄だけに限り、載っていない銘柄の明細は
+      // 切り捨てない（明細が完全な履歴である前提を壊さず、渡し
+      // 忘れで分割直前数量が小さくなり移管を吸収しないため）。
       if (
         asOfDate !== null &&
         Object.hasOwn(initialQuantities, code) &&
-        trade.date <= asOfDate
+        (trade.date <= asOfDate ||
+          isSplitAlreadyReflectedInSnapshot(trade, asOfDate))
       ) {
         continue;
       }

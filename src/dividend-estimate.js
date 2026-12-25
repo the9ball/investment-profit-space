@@ -31,6 +31,7 @@
  */
 
 import { instrumentKey } from './trade-csv.js';
+import { isSplitAlreadyReflectedInSnapshot } from './stock-split.js';
 
 function requireObject(value, name) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -229,23 +230,6 @@ function sortTradesByDate(trades) {
           ? -1
           : 1))
     .map(({ trade }) => trade);
-}
-
-/**
- * 効力発生日（なければ受渡日）以降・約定日前のスナップショットに
- * 既に反映済みの分割行か。証券会社の保有表示は効力発生時点で
- * 分割反映後の数量・平均取得価格になる一方、CSVの分割入庫行は
- * 受渡日（約定日）がその後になることがある。そのまま約定日順に
- * 再生すると分割が二重に適用されるため、反映済みとして除外する。
- * 前提として、効力発生日以降のスナップショットは分割反映後の
- * 数量・平均取得価格でなければならない。
- */
-function isSplitAlreadyReflectedInSnapshot(trade, asOfDate) {
-  return (
-    trade.kind === 'stock_split' &&
-    (trade.splitEffectiveDate ?? trade.settlementDate) <= asOfDate &&
-    trade.date > asOfDate
-  );
 }
 
 function initialStates(snapshot) {
