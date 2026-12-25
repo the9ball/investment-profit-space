@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Guard against tracked data files
+        run: |
+          files="$(git -c core.quotePath=false ls-files)"
+          bad="$(printf '%s\n' "$files" | grep -iE '\.(csv|tsv|xls|xlsx|png|jpe?g|gif|webp|heic|zip)$|\.json\.gz$|(^|/)\.env[^/]*$|(^|/)[^/]*(export|state|backup)[^/]*\.json$|\.local\.json$|^(exports|data)/|(^|/)(node_modules|__pycache__)/|(^|/)\.DS_Store$|\.swp$' || true)"
+          if [ -n "$bad" ]; then
+            echo "Tracked files that must not be committed (see .gitignore):"
+            echo "$bad"
+            exit 1
+          fi
+      - name: Node tests
+        run: node --test
+      - name: Python tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
