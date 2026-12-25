@@ -925,3 +925,46 @@ test('普通分配金0円でも分母が不明・0以下なら利回りは null�
   assert.equal(known.yieldApproximate, false);
   assert.equal(known.yieldDenominatorFallback, true);
 });
+
+test('予測明細だけの年は年次入力の実績を消さず加算する', () => {
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [
+      {
+        paymentDate: '2027-06-30',
+        amount: 500,
+        eligibleQuantity: 100,
+        forecast: true,
+      },
+    ],
+    year: 2027,
+    fallbackOrdinaryDividends: 10_000,
+    acquisitionCost: 200_000,
+  });
+  assert.equal(resolved.ordinaryDividends, 10_500);
+  assert.equal(resolved.source, 'fallback+forecast');
+  assert.equal(resolved.paymentCount, 1);
+});
+
+test('予測明細だけ・年次入力なしの年は予測のみを使う', () => {
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [
+      { paymentDate: '2027-06-30', amount: 500, forecast: 1 },
+    ],
+    year: 2027,
+  });
+  assert.equal(resolved.ordinaryDividends, 500);
+  assert.equal(resolved.source, 'payments');
+});
+
+test('実績明細がある年は年次入力を使わない（従来どおり）', () => {
+  const resolved = resolveAnnualDividends({
+    dividendPayments: [
+      { paymentDate: '2027-06-30', amount: 800 },
+      { paymentDate: '2027-12-31', amount: 500, forecast: true },
+    ],
+    year: 2027,
+    fallbackOrdinaryDividends: 10_000,
+  });
+  assert.equal(resolved.ordinaryDividends, 1_300);
+  assert.equal(resolved.source, 'payments');
+});

@@ -116,3 +116,54 @@ test('推定明細のassetTypeでも種別絞り込みできる', () => {
   assert.equal(filterDividendPayments(estimated, { type: 'stock' }).length, 1);
   assert.equal(filterDividendPayments(estimated, { type: 'fund' }).length, 1);
 });
+
+test('holdingIdやyearが欠けた年次レコードは例外で止まる', () => {
+  assert.throws(
+    () => mergeEstimatedAnnualRecords([], [{ holding_id: 'a', year: 2026 }]),
+    TypeError,
+  );
+  assert.throws(
+    () => mergeEstimatedAnnualRecords([{ year: 2026 }], []),
+    TypeError,
+  );
+  assert.throws(
+    () => mergeEstimatedAnnualRecords([], [{ holdingId: 'a' }]),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      mergeEstimatedAnnualRecords(
+        [
+          { holdingId: 'a', year: 2026 },
+          { holdingId: 'a', year: 2026 },
+        ],
+        [],
+      ),
+    TypeError,
+  );
+});
+
+test('新規追加でもincomingのidは持ち込まない', () => {
+  const result = mergeEstimatedAnnualRecords(
+    [{ id: 1, holdingId: 'a', year: 2026, estimated: true }],
+    [{ id: 1, holdingId: 'b', year: 2026, endValue: 500 }],
+  );
+  assert.equal(result.added, 1);
+  assert.equal(result.records[1].id, undefined);
+});
+
+test('フラグが1（0/1）でも予測・推定として扱う', () => {
+  const payments = [
+    { name: 'ダミー株A', paymentDate: '2027-06-30', forecast: 1, estimated: 1 },
+    { name: 'ダミー株B', paymentDate: '2026-06-30', estimated: 1 },
+  ];
+  assert.equal(dividendPaymentCategory(payments[0]), 'forecast');
+  assert.equal(dividendPaymentCategory(payments[1]), 'estimated');
+  assert.equal(selectDividendPayments(payments).length, 1);
+  const merged = mergeEstimatedAnnualRecords(
+    [{ holdingId: 'a', year: 2026, endValue: 100, estimated: 1 }],
+    [{ holdingId: 'a', year: 2026, endValue: 200 }],
+  );
+  assert.equal(merged.updated, 1);
+  assert.equal(merged.records[0].endValue, 200);
+});

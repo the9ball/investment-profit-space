@@ -85,8 +85,10 @@ function requireObject(value, name) {
  * 損益分だけ差が出る。purchases には再投資による買付を含めないこと。
  *
  * 特別分配金は元本の払い戻しであり利益ではないため、配当列には含めない。
- * 売却損益（priceGain）は total から配当列を引いた残差で、価格変動のほか
- * 売却損益や元本払戻しの影響も含む。
+ * 売却損益列（priceGain）は total から配当列を引いた残差で、価格変動のほか
+ * 実現損益（売却で確定した損益）や元本払戻しの影響も含む。
+ * なお全期間累計（computeCumulative）の priceGain は現在評価額−取得総額、
+ * すなわち保有中の評価損益のみで、売却済み分の実現損益は含まない。
  *
  * @param {object} input
  * @param {number} input.beginValue 期首評価額（年内購入の場合は0）
@@ -130,7 +132,7 @@ function requireObject(value, name) {
  *   yieldDenominatorFallback は分母が按分ではなく取得総額フォールバック
  *   であること。分母が分かる普通分配金0円の年は個別利回り0%で
  *   概算マーカー不要だが、合計利回りでは分母の根拠として概算伝播に使う。
- *   dividends は配当・分配金列、priceGain は売却損益、total は合計、
+ *   dividends は配当・分配金列、priceGain は売却損益列（残差）、total は合計、
  *   yieldOnCost は取得利回り（分母が不明・0以下の場合は、普通分配金が
  *   0円の年でも 0% ではなく null とし、表示は N/A とする。0% になるのは
  *   分母が正の値として分かる場合だけである）。
@@ -714,8 +716,14 @@ export function summarizeDividendPayments(payments, options = {}) {
 /**
  * 年ごとの配当合計を、明細優先・年次入力フォールバックで解決する。
  *
- * 明細がある年は明細合計だけを使い、年次データへ直接入力された合計額は
- * 使わない（二重計上防止）。明細がない年だけフォールバック値を使う。
+ * 実績明細（forecast でない明細）がある年は明細合計だけを使い、年次データへ
+ * 直接入力された合計額は使わない（二重計上防止）。明細がない年だけ
+ * フォールバック値を使う。予測明細（forecast）だけがある年は、年次入力の
+ * 実績を消さず、フォールバック実績に予測明細を加算する
+ * （source は 'fallback+forecast'）。前提として、フォールバックは予測分を
+ * 含まない実績であり、実績が年次入力へ更新された後は対応する予測明細を
+ * 残さないこと（残すと加算で二重計上になる）。フォールバックが全て0なら予測のみ
+ * （source は 'payments'）。
  * 表示側は source を見て、どちらの値か分かるようにすること。
  *
  * 戻り値は computeAnnual へそのままスプレッドして渡せる
@@ -733,7 +741,7 @@ export function summarizeDividendPayments(payments, options = {}) {
  * @param {number|null} [input.acquisitionCost=null] 取得総額（分母のフォールバック）
  * @param {number} [input.unitBasis=1] 価格の単位数量（株式1、投資信託10000）
  * @returns {object} summarizeDividendPayments の戻り値に
- *   source（'payments' または 'fallback'）を加えたもの
+ *   source（'payments' / 'fallback' / 'fallback+forecast'）を加えたもの
  */
 export function resolveAnnualDividends(input) {
   requireObject(input, 'input');
@@ -750,14 +758,23 @@ export function resolveAnnualDividends(input) {
   if (!Number.isInteger(year)) {
     throw new TypeError('year must be an integer');
   }
-  const summary = summarizeDividendPayments(dividendPayments, {
-    year,
-    averageAcquisitionPrice,
-    acquisitionCost,
-    unitBasis,
-  });
-  if (summary.paymentCount > 0) {
-    return { ...summary, source: 'payments' };
+  if (!Array.isArray(dividendPayments)) {
+    throw new TypeError('dividendPayments must be an array');
+  }
+  const isForecast = (p) => p?.forecast === true || p?.forecast === 1;
+  const actualPayments = dividendPayments.filter((p) => !isForecast(p));
+  const forecastPayments = dividendPayments.filter(isForecast);
+  const summarize = (payments) =>
+    summarizeDividendPayments(payments, {
+      year,
+      averageAcquisitionPrice,
+      acquisitionCost,
+      unitBasis,
+    });
+  const actualSummary = summarize(actualPayments);
+  if (actualSummary.paymentCount > 0) {
+    // 実績明細がある年は従来どおり明細優先（予測込みなら予測も含める）。
+    return { ...summarize(dividendPayments), source: 'payments' };
   }
   requireNonNegative(fallbackOrdinaryDividends, 'fallbackOrdinaryDividends');
   requireNonNegative(fallbackSpecialDividends, 'fallbackSpecialDividends');
@@ -773,19 +790,33 @@ export function resolveAnnualDividends(input) {
       'fallbackReinvestedDividends must not exceed fallback ordinary + special',
     );
   }
+  const forecastSummary = summarize(forecastPayments);
+  const hasFallback =
+    fallbackOrdinaryDividends > 0 ||
+    fallbackSpecialDividends > 0 ||
+    fallbackReinvestedDividends > 0;
+  if (forecastSummary.paymentCount > 0 && !hasFallback) {
+    return { ...forecastSummary, source: 'payments' };
+  }
+  const ordinaryDividends =
+    fallbackOrdinaryDividends + forecastSummary.ordinaryDividends;
   return {
-    ordinaryDividends: fallbackOrdinaryDividends,
-    specialDividends: fallbackSpecialDividends,
-    reinvestedDividends: fallbackReinvestedDividends,
+    ordinaryDividends,
+    specialDividends:
+      fallbackSpecialDividends + forecastSummary.specialDividends,
+    reinvestedDividends:
+      fallbackReinvestedDividends + forecastSummary.reinvestedDividends,
     cashDividends:
       fallbackOrdinaryDividends +
       fallbackSpecialDividends -
-      fallbackReinvestedDividends,
-    paymentCount: 0,
+      fallbackReinvestedDividends +
+      forecastSummary.cashDividends,
+    paymentCount: forecastSummary.paymentCount,
     yieldDenominator: acquisitionCost,
-    yieldApproximate: fallbackOrdinaryDividends > 0,
+    yieldApproximate: ordinaryDividends > 0,
     yieldDenominatorFallback: true,
-    source: 'fallback',
+    source:
+      forecastSummary.paymentCount > 0 ? 'fallback+forecast' : 'fallback',
   };
 }
 
