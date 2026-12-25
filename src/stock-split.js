@@ -259,10 +259,7 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
     const firstDate = group.indexes
       .map((index) => result[index].date)
       .sort()[0];
-    // 保存済みの stock_split 行は、このイベントの期待増分を既に
-    // 満たしている分として控除する。控除しないと、分類保存後に
-    // 増分取り込みされた同日の本当の移管が期待増分を再度満たし、
-    // 分割へ吸収されて原価が消える。
+    // 保存済みの stock_split 行があるイベントは分類済みとして扱う。
     const alreadyClassified = result.filter(
       (trade) =>
         trade.kind === 'stock_split' &&
@@ -271,30 +268,22 @@ export function classifyStockSplitTransfers(trades, splitEvents = [], options = 
         (trade.splitEffectiveDate === event.effectiveDate ||
           (trade.settlementDate ?? trade.date) === event.settlementDate),
     );
-    const alreadyQuantity = alreadyClassified.reduce(
-      (sum, trade) => sum + trade.quantity,
-      0,
-    );
-    const alreadyBefore = alreadyClassified
-      .filter((trade) => trade.date < firstDate)
-      .reduce((sum, trade) => sum + trade.quantity, 0);
-    const prior = quantityBefore(group.code, firstDate) - alreadyBefore;
-    const expectedTotal = prior * (event.ratio - 1);
-    let expected = expectedTotal - alreadyQuantity;
-    // 保存済み分割行だけで、その行数の端数許容込みでイベントが
-    // 成立済みなら、残り期待増分は0として追加行を吸収しない。
-    // 非整数比率では端数切り捨て分の残り（例: 1.5株）が残り、
-    // 増分取り込みされた実移管1株がその範囲に収まってしまうため。
     if (alreadyClassified.length > 0) {
-      const totalEpsilon = Math.max(1e-9, Math.abs(expectedTotal) * 1e-12);
-      const totalShortage = expectedTotal - alreadyQuantity;
-      const alreadySatisfied =
-        totalShortage >= -totalEpsilon &&
-        (Number.isInteger(event.ratio)
-          ? Math.abs(totalShortage) <= totalEpsilon
-          : totalShortage < alreadyClassified.length - totalEpsilon);
-      if (alreadySatisfied) expected = 0;
+      // 保存済み分割行があるイベントへは、追加の入庫行を自動では
+      // 吸収しない。約定日がずれると分割前数量の再計算でイベントが
+      // 再成立し、実移管まで分類され得るため、明示的な再照合が
+      // 必要な未分類として保留する（部分取り込みの滞留は許容）。
+      warnings.push({
+        code: group.code,
+        settlementDate: group.settlementDate,
+        reason: 'split event already classified; additional transfer_in requires explicit recheck',
+        transferQuantity: group.quantity,
+        ratio: event.ratio,
+      });
+      continue;
     }
+    const prior = quantityBefore(group.code, firstDate);
+    const expected = prior * (event.ratio - 1);
     // 許容誤差は端数株の現金精算で説明できる範囲だけに限る。
     // 口座（入庫行）ごとに1株未満の端数が切り捨てられる想定で、
     // 期待値より少ない方向に、差が入庫行数未満の場合だけ一致と

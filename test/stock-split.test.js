@@ -463,7 +463,9 @@ test('分類保存後の増分取り込みで本当の移管を再吸収しな�
   assert.equal(second.trades[2].kind, 'transfer_in');
   assert.equal(second.unclassifiedTransferIns.length, 1);
   assert.equal(
-    second.warnings.some((w) => w.reason === 'split quantity mismatch'),
+    second.warnings.some((w) =>
+      w.reason.startsWith('split event already classified'),
+    ),
     true,
   );
 });
@@ -497,4 +499,35 @@ test('非整数比率でも成立済みイベントへ追加行を吸収しな�
   );
   assert.equal(second.trades[4].kind, 'transfer_in');
   assert.equal(second.unclassifiedTransferIns.length, 1);
+});
+
+test('保存済み分割行があるイベントへ追加行を自動吸収しない', () => {
+  // 約定日がずれた買付が間に入ると分割前数量が再計算され
+  // イベントが再成立し得るため、保存済み分割行があるイベントの
+  // 追加入庫は明示的な再照合が必要な未分類として保留する。
+  const first = classifyStockSplitTransfers(
+    [buy(), splitTransfer({ quantity: 100, amount: null })],
+    [{ ...event, ratio: 2 }],
+  );
+  const second = classifyStockSplitTransfers(
+    [
+      ...first.trades,
+      buy({ date: '2026-03-30', settlementDate: '2026-04-01' }),
+      splitTransfer({
+        date: '2026-04-01',
+        quantity: 100,
+        amount: 150000,
+        unitPrice: 1500,
+      }),
+    ],
+    [{ ...event, ratio: 2 }],
+  );
+  assert.equal(second.trades[3].kind, 'transfer_in');
+  assert.equal(second.unclassifiedTransferIns.length, 1);
+  assert.equal(
+    second.warnings.some((w) =>
+      w.reason.startsWith('split event already classified'),
+    ),
+    true,
+  );
 });
